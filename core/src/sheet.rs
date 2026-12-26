@@ -15,7 +15,7 @@ pub struct Page {
     units_per_mm: f64,
     pub plot_style: String,
     /// Střed, šířka, výška a měřítko (jednotky listu na jednotku modelu).
-    viewports: Vec<[f64; 5]>,
+    pub viewports: Vec<[f64; 5]>,
     pub handles: Vec<Handle>,
     pub block: Handle,
 }
@@ -171,6 +171,37 @@ pub fn apply_overrides(doc: &mut CadDocument, set: &HashMap<String, Override>, p
             if let Some(w) = weight {
                 l.line_weight = w;
             }
+        }
+    }
+}
+
+/// MSLTSCALE: v modelu se typy čar násobí měřítkem popisků (CANNOSCALE).
+pub fn model_linetype_factor(doc: &CadDocument) -> f64 {
+    let handle = doc.objects.values().find_map(|o| match o {
+        ObjectType::Dictionary(d) => d.entries.iter().find(|(k, _)| k.eq_ignore_ascii_case("MSLTSCALE")).map(|(_, h)| *h),
+        _ => None,
+    });
+    let on = match handle.and_then(|h| doc.objects.get(&h)) {
+        Some(ObjectType::DictionaryVariable(v)) => v.value.trim() != "0",
+        _ => true, // výchozí hodnota se do výkresu nezapisuje
+    };
+    let value = doc.header.annotation_scale_value;
+    if on && value.is_finite() && value > 0.0 {
+        1.0 / value
+    } else {
+        1.0
+    }
+}
+
+pub fn has_marks(doc: &CadDocument) -> bool {
+    doc.line_types.iter().any(|t| t.elements.iter().any(|e| e.complex.is_some()))
+}
+
+/// Velikost značek a písmen v typech čar; délky čárek se nemění.
+pub fn scale_marks(doc: &mut CadDocument, k: f64) {
+    for t in doc.line_types.iter_mut() {
+        for c in t.elements.iter_mut().filter_map(|e| e.complex.as_mut()) {
+            c.scale *= k;
         }
     }
 }

@@ -204,7 +204,7 @@ function renderFile() {
       if (i.missingPlotStyle) kids.push(el('p', { className: 'warn', textContent: `Chybí tiskový styl ${i.missingPlotStyle}. Přidej ho mezi svoje soubory, zatím jsou barvy z výkresu.` }));
     }
     const step = k => () => guard(() => { state.lts = k ? state.lts * k : 1; return compileLayout(true); });
-    kids.push(el('h2', { textContent: 'Typy čar' }), el('p', { className: 'soft', textContent: `Měřítko ve výkresu ${num(state.summary.ltscale, 2)}, zobrazené ${num(state.summary.ltscale * state.lts, 2)}. Když čárky splývají nebo nejsou vidět, změň ho. Výkres zůstane beze změny.` }),
+    kids.push(el('h2', { textContent: 'Typy čar' }), el('p', { className: 'soft', textContent: `Měřítko ve výkresu (LTSCALE) ${num(state.summary.ltscale, 2)}` + (!i.sheet && state.summary.modelFactor !== 1 ? `, v modelu krát ${num(state.summary.modelFactor, 2)} podle měřítka popisků ${state.summary.annotationScale}` : '') + (state.lts !== 1 ? `. Teď zobrazené ${num(state.lts, 2)}krát` : '') + `. Tlačítka mění jen zobrazení, výkres ne.` }),
       el('div', { className: 'row' }, el('button', { textContent: 'Jemnější', onclick: step(.5) }), el('button', { textContent: 'Hrubší', onclick: step(2) }), el('button', { textContent: 'Původní', onclick: step(0) })));
     if (i.missingFonts.length) kids.push(el('h2', { textContent: 'Ve výkresu chybí písma' }), el('ul', {}, ...i.missingFonts.map(f => el('li', { textContent: f }))), el('p', { className: 'soft', textContent: 'Texty jsou zatím náhradním písmem. Značky v typech čar se bez svého SHX nekreslí.' }));
     const xr = Object.entries(i.skipped).filter(([k]) => /xref/i.test(k)), other = Object.entries(i.skipped).filter(([k]) => !/xref|paper-space viewport|is not plotted/i.test(k));
@@ -238,6 +238,21 @@ function renderBar() {
       ...INKS.map((k, i) => { const d = el('i'); d.style.background = k.css; const x = el('button', { className: 'ink', onclick: () => { state.ink = i; renderBar(); } }, d); x.setAttribute('aria-label', k.name); x.setAttribute('aria-pressed', state.ink === i); return x; }),
       act('Zpět', () => { over.notes.pop(); saveNotes(); }), act('Sdílet do CADu', () => guard(() => { if (!over.notes.length) return hint('Zatím tu není žádná poznámka.'); return share(new File([notesToDxf(over.notes)], base() + ' poznamky.dxf', { type: 'application/dxf' })); })));
   }
+}
+// ---- měřítko na displeji: iPad má 264 bodů na palec, tedy 132 bodů CSS (iPad mini a iPhone 163)
+const pxPerMm = () => (Math.min(screen.width, screen.height) < 760 ? 163 : 132) / 25.4;
+const unitMm = () => ({ 1: 25.4, 2: 304.8, 4: 1, 5: 10, 6: 1000 })[state.summary?.units] ?? 1000;
+const SCALES = [50, 100, 200, 250, 500, 1000, 2000, 5000, 10000], PERCENT = [50, 100, 200, 400];
+function showScale() {
+  const s = $('scale'); s.hidden = !state.info || state.three; if (s.hidden) return;
+  const sh = view.sheet, now = sh ? view.zoom * sh.unitsPerMm / pxPerMm() * 100 : unitMm() * pxPerMm() / view.zoom;
+  const label = sh ? `List ${Math.round(now).toLocaleString('cs-CZ')} %` : '1 : ' + (now < 10 ? num(now, 1) : Number(now.toPrecision(now < 1000 ? 3 : 4)).toLocaleString('cs-CZ', { maximumFractionDigits: 0 }));
+  if (s.options.length && s.dataset.sheet === String(!!sh)) { if (s.options[0].text !== label) s.options[0].text = label; s.selectedIndex = 0; return; }
+  s.dataset.sheet = !!sh; s.replaceChildren(new Option(label, ''), ...(sh ? PERCENT.map(p => new Option(p === 100 ? '100 % (skutečná velikost)' : p + ' %', p)) : SCALES.map(n => new Option('1 : ' + n.toLocaleString('cs-CZ'), n))));
+}
+function pickScale() {
+  const v = Number($('scale').value); if (!v) return;
+  view.zoom = view.sheet ? v / 100 * pxPerMm() / view.sheet.unitsPerMm : unitMm() * pxPerMm() / v; $('scale').selectedIndex = 0; view.redraw();
 }
 function saveNotes() { view.redraw(); noteStore.put(noteKey(), over.notes).catch(e => hint('Poznámky se neuložily: ' + e.message)); }
 function askText(title, placeholder, confirm) {
@@ -326,7 +341,8 @@ const loaded = files => Promise.all(files.map(async f => ({ name: f.name, data: 
 
 function main() {
   try { view = new View($('view')); } catch (e) { $('empty').querySelector('p').textContent = e.message; return; }
-  over = new Overlay(view, $('over')); window.cadipad = { view, over, state };
+  over = new Overlay(view, $('over')); const drawOver = view.ondraw; view.ondraw = () => { drawOver(); showScale(); }; $('scale').onchange = pickScale;
+  window.cadipad = { view, over, state };
   view.onlost = () => { hint('Zařízení uvolnilo grafickou paměť. Otevři výkres znovu.', 20000); };
   startWorker(); gestures($('view'));
   $('open').onclick = $('open2').onclick = () => $('pick-drawing').click();

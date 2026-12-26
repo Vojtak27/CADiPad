@@ -98,6 +98,9 @@ impl Cad {
         if ltscale.is_finite() && ltscale > 0.0 {
             view.header.linetype_scale *= ltscale;
         }
+        if model {
+            view.header.linetype_scale *= sheet::model_linetype_factor(doc);
+        }
         let page = if model { None } else { sheet::page(doc, &layout) };
         let (mut pens, mut missing_plot) = (sheet::Pens::default(), None);
         let changed = if model { HashMap::new() } else { sheet::overrides(doc) };
@@ -127,18 +130,34 @@ impl Cad {
         // Výřez s vlastními hladinami se kreslí zvlášť z výkresu s přepsanými hladinami.
         let render = |view: &CadDocument, options: &CompileOptions| -> Scene {
             let Some(page) = &page else { return compile(view, options) };
-            let special: Vec<Handle> = page.handles.iter().copied().filter(|h| changed.contains_key(h)).collect();
-            if special.is_empty() {
+            // Knihovna násobí značky v typech čar měřítkem výřezu podruhé, proto se jim předem vydělí.
+            let marks = sheet::has_marks(view);
+            let mut groups: Vec<(f64, Option<Handle>, Vec<Handle>)> = Vec::new();
+            for (h, v) in page.handles.iter().zip(&page.viewports) {
+                let scale = if marks { v[4].abs() } else { 1.0 };
+                let own = changed.contains_key(h).then_some(*h);
+                if own.is_none() && (scale - 1.0).abs() < 1e-9 {
+                    continue;
+                }
+                match groups.iter_mut().find(|g| own.is_none() && g.1.is_none() && (g.0 / scale - 1.0).abs() < 1e-9) {
+                    Some(g) => g.2.push(*h),
+                    None => groups.push((scale, own, vec![*h])),
+                }
+            }
+            if groups.is_empty() {
                 return compile(view, options);
             }
             let mut base = view.clone();
-            sheet::keep_only(&mut base, page.block, |h| !special.contains(&h));
+            sheet::keep_only(&mut base, page.block, |h| !groups.iter().any(|g| g.2.contains(&h)));
             let mut out = compile(&base, options);
             drop(base);
-            for viewport in special.iter().rev() {
+            for (scale, own, handles) in groups.iter().rev() {
                 let mut one = view.clone();
-                sheet::keep_only(&mut one, page.block, |h| h == *viewport);
-                sheet::apply_overrides(&mut one, &changed[viewport], &pens);
+                sheet::keep_only(&mut one, page.block, |h| handles.contains(&h));
+                sheet::scale_marks(&mut one, 1.0 / scale);
+                if let Some(h) = own {
+                    sheet::apply_overrides(&mut one, &changed[h], &pens);
+                }
                 out = stack(compile(&one, options), out);
             }
             out
@@ -297,7 +316,7 @@ impl Cad {
             "layouts": layouts.into_iter().map(|l| l.1).collect::<Vec<_>>(),
             "solids": solids, "bim": with_bim, "bimIncomplete": incomplete,
             "units": doc.header.insertion_units,
-            "ltscale": doc.header.linetype_scale, "psltscale": doc.header.paper_space_linetype_scaling,
+            "ltscale": doc.header.linetype_scale, "modelFactor": sheet::model_linetype_factor(doc), "annotationScale": doc.header.current_annotation_scale, "psltscale": doc.header.paper_space_linetype_scaling,
         })
     }
 
