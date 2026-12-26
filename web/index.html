@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="CADiPad">
+<title>CADiPad</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <button id="open" class="primary">Otevřít výkres</button>
+  <span id="title"></span>
+  <select id="layout" aria-label="Model nebo rozvržení" hidden></select>
+  <div class="group" role="group" aria-label="Pohled">
+    <button id="v2d" aria-pressed="true">2D</button>
+    <button id="v3d" aria-pressed="false">3D</button>
+  </div>
+  <button id="fit">Celý výkres</button>
+  <button id="bg">Světlé pozadí</button>
+  <button id="toggle" aria-pressed="true">Panel</button>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="empty">
+      <h1>CADiPad</h1>
+      <p>Otevři DWG nebo DXF z aplikace Soubory, třeba z OneDrivu. Výkres se zpracuje v tomhle zařízení a nikam se neposílá.</p>
+      <button id="open2" class="primary">Otevřít výkres</button>
+    </div>
+    <div id="busy" hidden role="status"></div>
+    <div id="hint" hidden></div>
+  </div>
+  <aside id="panel">
+    <nav role="tablist">
+      <button role="tab" data-tab="layers" aria-selected="true">Hladiny</button>
+      <button role="tab" data-tab="item" aria-selected="false">Prvek</button>
+      <button role="tab" data-tab="file" aria-selected="false">Soubor</button>
+    </nav>
+    <section id="tab-layers"></section>
+    <section id="tab-item" hidden></section>
+    <section id="tab-file" hidden></section>
+  </aside>
+</main>
+<input type="file" id="pick-drawing" hidden>
+<input type="file" id="pick-fonts" multiple hidden>
+<input type="file" id="pick-xref" multiple hidden>
+<script type="module" src="app.js"></script>
+</body>
+</html>

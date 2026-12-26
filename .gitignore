@@ -1,0 +1,15 @@
+# Výkresy, písma a výpisy uživatele do veřejného repozitáře NIKDY nepatří
+*.dwg
+*.dxf
+*.dwt
+*.bak
+*.shx
+*.shp
+*.lin
+*.csv
+*.xlsx
+*.ifc
+target/
+dist/
+node_modules/
+web/pkg/

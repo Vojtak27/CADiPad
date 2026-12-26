@@ -1,0 +1,35 @@
+name: Web
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages, cancel-in-progress: true }
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: '${{ steps.deploy.outputs.page_url }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kontrola, že tu nejsou výkresy ani písma uživatele
+        run: '! git ls-files | grep -iE "\.(dwg|dxf|dwt|shx|shp|lin|csv|xlsx|ifc)$"'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/wasm-bindgen
+            core/target
+          key: wasm-${{ hashFiles('core/Cargo.lock', 'core/src/**') }}
+          restore-keys: wasm-
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - run: test -x ~/.cargo/bin/wasm-bindgen || cargo install wasm-bindgen-cli --version 0.2.121 --locked
+      - run: cargo build --release --locked --target wasm32-unknown-unknown
+        working-directory: core
+      - run: |
+          wasm-bindgen --target web --out-dir web/pkg core/target/wasm32-unknown-unknown/release/cadipad_core.wasm
+          sed -i "s/__VERSION__/$(date +%Y-%m-%d)-${GITHUB_SHA::7}/" web/app.js web/sw.js
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: web }
+      - id: deploy
+        uses: actions/deploy-pages@v4
