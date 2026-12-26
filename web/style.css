@@ -4,6 +4,7 @@
 html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
 body{display:flex;flex-direction:column;font:15px/1.4 -apple-system,system-ui,"Segoe UI",sans-serif;color:var(--ink);background:var(--paper);padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);-webkit-user-select:none;user-select:none;-webkit-text-size-adjust:100%}
 button,select,input{font:inherit;color:inherit}
+select,input{font-size:16px!important} /* pod 16 px iPad při klepnutí zvětší celou stránku */
 button,select{min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:var(--paper);touch-action:manipulation}
 button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}

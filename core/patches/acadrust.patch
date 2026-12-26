@@ -1,0 +1,267 @@
+diff --git a/src/entities/modification/explode/leaders.rs b/src/entities/modification/explode/leaders.rs
+index 44055c8..a820def 100644
+--- a/src/entities/modification/explode/leaders.rs
++++ b/src/entities/modification/explode/leaders.rs
+@@ -370,6 +370,26 @@ fn text_hangs_from(ml: &MultiLeader) -> AttachmentPoint {
+ /// the rotation beside it can stay zero for a leader placed in a turned view.
+ /// A direction left at +X says nothing, so the rotation is used then.
+ fn text_rotation(ml: &MultiLeader) -> f64 {
++    let stored = stored_text_rotation(ml);
++    // CADiPad: text beside a landing runs along it. BricsCAD can store the axis
++    // of a turned view as the direction, which would draw the text askew.
++    let landing = ml.context.leader_roots.iter().find(|root| {
++        ml.enable_dogleg && root.landing_distance > 0.0 && root.direction.x.hypot(root.direction.y) > 1e-9
++    });
++    let sideways = ml.text_attachment_direction == TextAttachmentDirectionType::Horizontal;
++    if let (Some(root), true, true) = (landing, sideways, ml.context.text_normal.z > 0.99) {
++        let angle = root.direction.y.atan2(root.direction.x);
++        if (stored - angle).sin().abs() > 0.01 {
++            // Of the two ways along the landing, the one that reads upright.
++            let (sin, cos) = angle.sin_cos();
++            let flip = cos < -1e-6 || (cos.abs() <= 1e-6 && sin < 0.0);
++            return if flip { (-sin).atan2(-cos) } else { sin.atan2(cos) };
++        }
++    }
++    stored
++}
++
++fn stored_text_rotation(ml: &MultiLeader) -> f64 {
+     let along = ml.context.text_direction;
+     let turned = along.y.abs() > 1e-9 || along.x < -1e-9;
+     if turned && ml.context.text_normal.z > 0.99 {
+diff --git a/src/entities/modification/explode/text.rs b/src/entities/modification/explode/text.rs
+index dd0795c..d6ca630 100644
+--- a/src/entities/modification/explode/text.rs
++++ b/src/entities/modification/explode/text.rs
+@@ -5,7 +5,8 @@ pub(super) fn wrap_paragraph(text: &str, width: f64, char_width: f64) -> Vec<Str
+     if width <= 0.0 || char_width <= 0.0 {
+         return vec![text.to_string()];
+     }
+-    let max_chars = ((width / char_width).floor() as usize).max(1);
++    use crate::entities::text::wrap_measure;
++    let limit = width / (char_width / 0.6) * wrap_measure::slack() + 1e-9;
+     let mut lines = Vec::new();
+     let mut line = String::new();
+     for word in text.split(' ') {
+@@ -14,7 +15,7 @@ pub(super) fn wrap_paragraph(text: &str, width: f64, char_width: f64) -> Vec<Str
+         } else {
+             format!("{line} {word}")
+         };
+-        if candidate.chars().count() > max_chars && !line.is_empty() {
++        if wrap_measure::width(&candidate) > limit && !line.is_empty() {
+             lines.push(std::mem::take(&mut line));
+             line = word.to_string();
+         } else {
+@@ -293,6 +294,7 @@ fn wrap_formatted_paragraphs(
+     width: f64,
+     base_height: f64,
+ ) -> Vec<Vec<LinePiece<'_>>> {
++    use crate::entities::text::wrap_measure;
+     let mut lines = Vec::new();
+     let (mut first, mut left, mut right) = (0.0, 0.0, 0.0);
+     let mut stops: Vec<f64> = Vec::new();
+@@ -313,7 +315,7 @@ fn wrap_formatted_paragraphs(
+                 .collect();
+             stops.sort_by(f64::total_cmp);
+         }
+-        let limit = if width > 0.0 { (width - right).max(0.0) } else { 0.0 };
++        let limit = if width > 0.0 { (width - right).max(0.0) * wrap_measure::slack() } else { 0.0 };
+         let mut origin = left + first;
+         let mut line = Vec::new();
+         let mut advance = origin;
+@@ -331,7 +333,6 @@ fn wrap_formatted_paragraphs(
+                 continue;
+             }
+             let char_width = span_height(span, base_height)
+-                * 0.6
+                 * span.properties.width_factor.unwrap_or(1.0).max(1e-9);
+             for (segment_index, segment) in value.split('\t').enumerate() {
+                 if segment_index > 0 {
+@@ -349,7 +350,7 @@ fn wrap_formatted_paragraphs(
+                         text: segment.to_string(),
+                         tab: std::mem::take(&mut tab),
+                     });
+-                    advance += segment.chars().count() as f64 * char_width;
++                    advance += wrap_measure::width(segment) * char_width;
+                     after_space = segment.ends_with(' ');
+                     continue;
+                 }
+@@ -358,7 +359,7 @@ fn wrap_formatted_paragraphs(
+                 let mut run_tab = false;
+                 for (index, word) in segment.split(' ').enumerate() {
+                     let token = if index == 0 { word.to_string() } else { format!(" {word}") };
+-                    let token_width = token.chars().count() as f64 * char_width;
++                    let token_width = wrap_measure::width(&token) * char_width;
+                     let breakable = index > 0 || after_space;
+                     if breakable
+                         && advance > origin + 1e-9
+@@ -379,7 +380,7 @@ fn wrap_formatted_paragraphs(
+                         run_x = left;
+                         run_tab = false;
+                         tab = false;
+-                        advance = left + word.chars().count() as f64 * char_width;
++                        advance = left + wrap_measure::width(word) * char_width;
+                     } else {
+                         if run.is_empty() {
+                             run_x = advance;
+diff --git a/src/entities/text.rs b/src/entities/text.rs
+index 9aaba52..b7e0604 100644
+--- a/src/entities/text.rs
++++ b/src/entities/text.rs
+@@ -3,6 +3,28 @@
+ use super::{Entity, EntityCommon};
+ use crate::types::{BoundingBox3D, Vector3};
+ 
++/// CADiPad: advances of the font whose MTEXT is being wrapped, in text
++/// heights, and how much longer than the frame a line may be.
++pub(crate) mod wrap_measure {
++    use std::cell::RefCell;
++    use std::collections::HashMap;
++    type Measure = Option<(HashMap<char, f64>, f64)>;
++    thread_local!(static CURRENT: RefCell<Measure> = const { RefCell::new(None) });
++    pub(crate) fn set(measure: Measure) {
++        CURRENT.with(|m| *m.borrow_mut() = measure);
++    }
++    /// Width of `text` in text heights.
++    pub(crate) fn width(text: &str) -> f64 {
++        CURRENT.with(|m| match &*m.borrow() {
++            Some((advances, _)) => text.chars().map(|c| advances.get(&c).copied().unwrap_or(0.6)).sum(),
++            None => text.chars().count() as f64 * 0.6,
++        })
++    }
++    pub(crate) fn slack() -> f64 {
++        CURRENT.with(|m| m.borrow().as_ref().map_or(1.0, |m| m.1))
++    }
++}
++
+ pub(crate) fn estimated_width_in_heights(s: &str) -> f64 {
+     s.chars()
+         .map(|c| match c as u32 {
+diff --git a/src/render/compile.rs b/src/render/compile.rs
+index b3e78e0..02450ef 100644
+--- a/src/render/compile.rs
++++ b/src/render/compile.rs
+@@ -2757,7 +2757,7 @@ impl Compiler<'_> {
+         if !leader.enable_dogleg {
+             return Vec::new();
+         }
+-        let mut laid = EntityType::MText(mtext.clone()).explode();
++        let mut laid = self.explode_measured(mtext);
+         self.layout_mtext_parts(mtext, &mut laid);
+         let (u, v) = mtext_text_axes(mtext);
+         // Each run: how far up the text it sits, and where it starts and ends along it.
+@@ -2858,6 +2858,7 @@ impl Compiler<'_> {
+                 let style = self.doc.dim_styles.get(&leader.dimension_style);
+                 ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
+             }
++            EntityType::MText(mtext) => self.explode_measured(mtext),
+             _ => entity.explode(),
+         };
+         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
+@@ -3118,9 +3119,40 @@ impl Compiler<'_> {
+         }
+     }
+ 
++    /// CADiPad: explode an MTEXT breaking its lines with the advances of its
++    /// own font instead of an average character width.
++    fn explode_measured(&mut self, mtext: &crate::entities::MText) -> Vec<EntityType> {
++        use crate::entities::text::wrap_measure;
++        let entity = EntityType::MText(Box::new(mtext.clone()));
++        if mtext.rectangle_width <= 0.0 {
++            return entity.explode();
++        }
++        let mut probe = Text::new();
++        probe.height = 1.0;
++        probe.style = mtext.style.clone();
++        let cap = self.cap_ratio(&probe.style);
++        let mut advances = HashMap::new();
++        for ch in mtext.value.chars().chain(" 0123456789".chars()) {
++            if !advances.contains_key(&ch) {
++                probe.value = ch.to_string();
++                let advance = self.text_advance(&probe) / cap;
++                advances.insert(ch, advance);
++            }
++        }
++        // A stand-in font can be wider than the drawing's own.
++        let stand_in = match self.font_for(&probe.style) {
++            Some(FaceFont::TrueType(font)) => font.name.starts_with("cadipad-"),
++            _ => false,
++        };
++        wrap_measure::set(Some((advances, if stand_in { 1.1 } else { 1.015 })));
++        let parts = entity.explode();
++        wrap_measure::set(None);
++        parts
++    }
++
+     /// The width and height of the ink of `mtext`, laid out as it is drawn.
+     fn mtext_ink_size(&mut self, mtext: &crate::entities::MText) -> Option<(f64, f64)> {
+-        let mut parts = EntityType::MText(Box::new(mtext.clone())).explode();
++        let mut parts = self.explode_measured(mtext);
+         self.layout_mtext_parts(mtext, &mut parts);
+         let (x_axis, y_axis) = mtext_text_axes(mtext);
+         let mut all = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+@@ -3675,12 +3707,30 @@ impl Compiler<'_> {
+                 .into_iter()
+                 .map(|curve| transform_curve(transform, curve))
+                 .collect();
++            if !poly.plinegen && self.has_pattern(entity, frame) {
++                for curve in curves {
++                    self.emit_analytic(&[curve], &[], entity, frame, source.clone());
++                }
++                return;
++            }
+             self.emit_analytic(&curves, &points, entity, frame, source);
++        } else if !poly.plinegen && points.len() > 2 && self.has_pattern(entity, frame) {
++            for step in points.windows(2) {
++                self.emit_dedicated(step, entity, frame, source.clone());
++            }
+         } else {
+             self.emit_dedicated(&points, entity, frame, source);
+         }
+     }
+ 
++    /// CADiPad: whether the entity's linetype has a pattern. With linetype
++    /// generation off, the pattern starts again in each polyline segment.
++    fn has_pattern(&self, entity: &EntityType, frame: &Frame) -> bool {
++        pattern_elements(self.doc, entity.common(), frame, &self.visual, self.pattern_scale, self.block_scale)
++            .iter()
++            .any(|mark| mark.length.abs() > 1e-12)
++    }
++
+     fn emit_polyline2d(
+         &mut self,
+         poly: &crate::entities::Polyline2D,
+@@ -3690,7 +3740,16 @@ impl Compiler<'_> {
+         source: EntityRef,
+     ) {
+         let points = world(transform, polyline2d_points(poly));
+-        if polyline2d_has_bulge(poly) {
++        let restart = poly.flags.bits() & (128 | 4) == 0 && points.len() > 2 && self.has_pattern(entity, frame);
++        if restart && polyline2d_has_bulge(poly) {
++            for curve in polyline2d_curves(poly) {
++                self.emit_analytic(&[transform_curve(transform, curve)], &[], entity, frame, source.clone());
++            }
++        } else if restart {
++            for step in points.windows(2) {
++                self.emit_dedicated(step, entity, frame, source.clone());
++            }
++        } else if polyline2d_has_bulge(poly) {
+             let curves: Vec<Curve> = polyline2d_curves(poly)
+                 .into_iter()
+                 .map(|curve| transform_curve(transform, curve))
+diff --git a/src/render/dash.rs b/src/render/dash.rs
+index 03850fe..679a14f 100644
+--- a/src/render/dash.rs
++++ b/src/render/dash.rs
+@@ -16,6 +16,11 @@ pub(crate) const MAX_PATTERN_REPEATS: f64 = 50_000.0;
+ /// Whole pattern repeats that fit `length`, or `None` when the pattern is too
+ /// dense to draw (see [`MAX_PATTERN_REPEATS`]).
+ pub(crate) fn pattern_repeats(length: f64, period: f64) -> Option<f64> {
++    // CADiPad: a curve shorter than one pattern is drawn continuous, without
++    // marks, instead of squeezing the whole pattern into it.
++    if length < period * (1.0 - 1e-6) {
++        return None;
++    }
+     let repeats = (length / period).round().max(1.0);
+     (repeats <= MAX_PATTERN_REPEATS).then_some(repeats)
+ }

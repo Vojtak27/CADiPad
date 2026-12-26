@@ -13,3 +13,4 @@ target/
 dist/
 node_modules/
 web/pkg/
+core/vendor/

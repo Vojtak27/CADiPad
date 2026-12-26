@@ -457,7 +457,16 @@ impl Cad {
                 }
             }
         }
-        for s in &scene.strokes {
+        // Na sebe navazující kusy jedné křivky (roh, kde vzor začíná znovu) se spojí bez zářezu.
+        let meets = |a: Option<&acadrust::render::Stroke>, b: Option<&acadrust::render::Stroke>| match (a, b) {
+            (Some(a), Some(b)) if !a.dot && !b.dot && a.source == b.source => match (a.points.last(), b.points.first()) {
+                (Some(p), Some(q)) => (*p - *q).length() < 1e-9,
+                _ => false,
+            },
+            _ => false,
+        };
+        for (k, s) in scene.strokes.iter().enumerate() {
+            let joined = [k > 0 && meets(scene.strokes.get(k - 1), Some(s)), meets(Some(s), scene.strokes.get(k + 1))];
             let id = p.id(s.source.selection_handle());
             let layer = p.layer(&s.style.layer);
             let flags = u8::from(s.style.aci7) * FLAG_ACI7;
@@ -478,7 +487,7 @@ impl Cad {
                 segment(points[0], points[0], [false; 2]);
             }
             for (i, w) in points.windows(2).enumerate() {
-                segment(w[0], w[1], [i == 0 && !round && !s.dot, i + 2 == n && !round && !s.dot]);
+                segment(w[0], w[1], [i == 0 && !round && !s.dot && !joined[0], i + 2 == n && !round && !s.dot && !joined[1]]);
             }
             if s.closed && n > 2 && points[n - 1] != points[0] {
                 segment(points[n - 1], points[0], [false; 2]);

@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "198c1e27763f089f3d9f2884ed02c6fd0c601ff2", default-features = false, features = ["render"] }
+acadrust = { path = "vendor/acadrust", default-features = false, features = ["render"] }
 ttf-parser = "0.25"
 earcut = "0.4.11"
 serde_json = "1"

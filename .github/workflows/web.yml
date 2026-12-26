@@ -19,10 +19,11 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/wasm-bindgen
             core/target
-          key: wasm-${{ hashFiles('core/Cargo.lock', 'core/src/**') }}
+          key: wasm-${{ hashFiles('core/Cargo.lock', 'core/src/**', 'core/patches/**') }}
           restore-keys: wasm-
       - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
       - run: test -x ~/.cargo/bin/wasm-bindgen || cargo install wasm-bindgen-cli --version 0.2.121 --locked
+      - run: core/prepare.sh
       - run: cargo build --release --locked --target wasm32-unknown-unknown
         working-directory: core
       - run: |

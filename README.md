@@ -13,7 +13,11 @@ Prohlížeč výkresů DWG a DXF pro iPad, včetně negrafických (BIM) vlastnos
 - `web/` – ovládání a kreslení ve WebGL2
 - `.github/workflows/web.yml` – sestavení a zveřejnění na GitHub Pages
 
+## Sestavení
+
+`core/prepare.sh` stáhne a upraví knihovnu, zbytek je v `.github/workflows/web.yml`.
+
 ## Použité části
 
-- [acadrust](https://github.com/hakanaktt/acadrust), MPL 2.0
+- [acadrust](https://github.com/hakanaktt/acadrust), MPL 2.0, s úpravami v `core/patches/`
 - písma Liberation, SIL Open Font License 1.1 (`core/fonts/OFL.txt`)
