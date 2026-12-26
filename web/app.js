@@ -10,7 +10,7 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const num = (v, d = 2) => Number(v).toLocaleString('cs-CZ', { minimumFractionDigits: d, maximumFractionDigits: d });
 const KINDS = { Line: 'Úsečka', LwPolyline: 'Křivka', Polyline2D: 'Křivka 2D', Polyline3D: 'Křivka 3D', Polyline: 'Křivka', Arc: 'Oblouk', Circle: 'Kružnice', Ellipse: 'Elipsa', Spline: 'Spline', Text: 'Text', MText: 'Odstavcový text', Insert: 'Blok', Hatch: 'Šrafa', Dimension: 'Kóta', Solid3D: '3D těleso', Body: 'Těleso', Surface: 'Plocha', Region: 'Oblast', Mesh: 'Síť', PolyfaceMesh: 'Síť', Face3D: '3D plocha', Solid: 'Výplň', Point: 'Bod', MultiLeader: 'Odkaz', Leader: 'Odkaz', Viewport: 'Výřez', RasterImage: 'Rastr', Wipeout: 'Maska', Table: 'Tabulka' };
 
-const state = { summary: null, info: null, name: '', vis: new Map(), state: null, kinds: new Set(), dim: false, query: '', selected: -1, marking: false, fonts: [], xrefs: [], three: false, layout: '', plot: 'auto', lts: 1, tool: 'pick', noteMode: 'draw', ink: 0, bim: null, theme: '' };
+const state = { summary: null, info: null, name: '', vis: new Map(), state: null, kinds: new Set(), dim: false, query: '', selected: -1, marking: false, fonts: [], xrefs: [], three: false, layout: '', plot: 'auto', lts: 1, tool: 'pick', picks: new Set(), editMode: 'pick', undo: false, redo: false, dirty: false, drawLayer: '', noteMode: 'draw', ink: 0, bim: null, theme: '' };
 let view, over, worker, calls = new Map(), counter = 0, serial = 0;
 
 function startWorker() {
@@ -36,10 +36,11 @@ async function guard(work) {
 }
 
 async function openDrawing(file, kept) {
+  if (state.dirty && !confirm('Úpravy ve výkresu ' + state.name + ' nejsou uložené. Opravdu otevřít jiný?')) return;
   const run = ++serial; $('empty').hidden = true; busy('Čtu ' + file.name + '…');
   const data = await file.arrayBuffer(); if (!kept) recentStore.add(file.name, data.slice(0)).catch(console.warn);
   let summary; try { summary = await ask('open', { data }, [data]); } catch (e) { if (!state.summary) $('empty').hidden = false; throw e; } if (run !== serial) return;
-  Object.assign(state, { summary, name: file.name, selected: -1, marking: false, state: null, kinds: new Set(), query: '', xrefs: [], layout: '', plot: 'auto', lts: 1, theme: '', vis: new Map(summary.layers.map(l => [l.name, l.on])) });
+  Object.assign(state, { summary, name: file.name, selected: -1, marking: false, state: null, kinds: new Set(), query: '', xrefs: [], picks: new Set(), editMode: 'pick', undo: false, redo: false, dirty: false, drawLayer: '', layout: '', plot: 'auto', lts: 1, theme: '', vis: new Map(summary.layers.map(l => [l.name, l.on])) });
   $('title').textContent = file.name; $('tools').hidden = false; setThree(false, true); setTool('pick'); renderSheets();
   await compileLayout(); showTab('layers');
   const c = state.info.core; if (Math.max(c[0][1] - c[0][0], c[1][1] - c[1][0]) > 5000) hint('Výkres je rozložený na velké ploše. Klepni na název hladiny a přiblížím ji.', 9000);
@@ -49,7 +50,7 @@ async function compileLayout(keep) {
   const run = serial; busy(state.layout ? 'Připravuji list…' : 'Připravuji geometrii…');
   const old = keep && view.info ? { t: view.target.map((v, i) => v + view.info.origin[i]), z: view.zoom } : null;
   const result = await ask('compile', { layout: state.layout, plot: state.plot, lts: state.lts }); if (run !== serial) return;
-  state.info = result.info; state.selected = -1; state.item = null; over.points = []; over.spot = null; view.load(result);
+  state.info = result.info; state.selected = -1; state.item = null; state.picks = new Set(); over.points = []; over.spot = null; view.load(result);
   if (old) { view.target = old.t.map((v, i) => v - result.info.origin[i]); view.zoom = old.z; }
   for (const n of result.info.layers) if (!state.vis.has(n)) state.vis.set(n, true);
   state.bim = state.summary.bim ? await ask('bim') : null; over.notes = await noteStore.get(noteKey()).catch(() => []);
@@ -150,6 +151,7 @@ function themeValues() {
 }
 function applyMarks() {
   if (!state.info) return; const colors = new Map();
+  for (const id of state.picks) colors.set(id, [255, 138, 0]);
   if (state.theme) for (const g of themeValues()) for (const id of g.ids) colors.set(id, g.color);
   if (state.marking) for (const id of state.info.withoutBim) colors.set(id, MISSING);
   view.setMarks(state.info.ids, colors, state.selected);
@@ -215,7 +217,7 @@ function renderFile() {
     if (i.simplifiedLinetypes) kids.push(el('p', { className: 'warn', textContent: 'Výkres je velký, čáry jsou proto kreslené plně bez typů čar.' }));
     if (i.pictures || i.fallbacks.length || other.length) kids.push(el('h2', { textContent: 'Co se nezobrazuje přesně' }), el('ul', {}, i.pictures ? el('li', { textContent: 'Rastrové obrázky: ' + i.pictures }) : null, ...i.fallbacks.map(k => el('li', { textContent: k + ': zjednodušeně' })), ...other.slice(0, 30).map(([k, n]) => el('li', { textContent: k + ' (' + n + '×)' }))));
   }
-  kids.push(el('h2', { textContent: 'O aplikaci' }), el('p', { className: 'soft', textContent: 'Verze __VERSION__. Aplikace výkresy jen čte, nic v nich nemění. Poznámky, písma a kopie posledních výkresů zůstávají v zařízení. DWG čte knihovna acadrust (licence MPL 2.0), náhradní písmo je Liberation (OFL).' }));
+  kids.push(el('h2', { textContent: 'O aplikaci' }), el('p', { className: 'soft', textContent: 'Verze __VERSION__. Původní výkres aplikace nikdy nepřepíše, úpravy ukládá do nové kopie DWG. Poznámky, písma a kopie posledních výkresů zůstávají v zařízení. DWG čte knihovna acadrust (licence MPL 2.0), náhradní písmo je Liberation (OFL).' }));
   box.replaceChildren(...kids);
 }
 async function reloadFonts() { state.fonts = await fontStore.all(); await sendFonts(); if (state.summary) await compileLayout(true); else renderFile(); }
@@ -223,7 +225,9 @@ async function reloadFonts() { state.fonts = await fontStore.all(); await sendFo
 // ---- nástroje
 function setTool(t) {
   state.tool = t; for (const b of document.querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === t);
-  if (t !== 'measure') over.points = []; if (t !== 'pick' && state.three) setThree(false); renderBar(); view.redraw();
+  if (t === 'edit' && state.layout) { hint('Úpravy se dělají v Modelu, přepni se na něj dole.'); return setTool('pick'); }
+  if (state.picks.size) { state.picks = new Set(); applyMarks(); } state.editMode = 'pick'; if (t === 'edit' && state.selected >= 0) { state.picks = new Set([state.selected]); state.selected = -1; applyMarks(); }
+  over.points = []; if (t !== 'pick' && state.three) setThree(false); renderBar(); view.redraw();
 }
 function renderBar() {
   const b = $('bar'), act = (t, f, on) => { const x = el('button', { textContent: t, onclick: f }); if (on != null) x.setAttribute('aria-pressed', on); return x; };
@@ -232,6 +236,8 @@ function renderBar() {
     const m = over.measure(), u = m.paper ? ' mm na papíře' : unit(), n = over.points.length;
     const t = n < 2 ? (n ? 'Klepni na další bod' : 'Klepni na první bod, chytá se konců čar') : `Celkem ${num(m.total, m.paper ? 1 : 2)}${u}` + (n > 2 ? `, plocha ${num(m.area)}${m.paper ? ' mm²' : u ? ' m²' : ''}` : '') + (Math.abs(m.z) > 1e-4 ? `, převýšení ${num(m.z, 3)}${u}` + (n === 2 && m.total ? ` (${num(m.z / m.total * 1000, 1)} ‰)` : '') : '');
     b.replaceChildren(el('span', { className: 'result', textContent: t }), act('Zpět o bod', () => { over.points.pop(); renderBar(); view.redraw(); }), act('Nové měření', () => { over.points = []; renderBar(); view.redraw(); }));
+  } else if (state.tool === 'edit') {
+    renderEdit(b, act);
   } else {
     const mode = (m, t) => act(t, () => { state.noteMode = m; renderBar(); }, state.noteMode === m);
     b.replaceChildren(mode('draw', 'Pero'), mode('text', 'Text'), mode('erase', 'Guma'),
@@ -253,6 +259,57 @@ function showScale() {
 function pickScale() {
   const v = Number($('scale').value); if (!v) return;
   view.zoom = view.sheet ? v / 100 * pxPerMm() / view.sheet.unitsPerMm : unitMm() * pxPerMm() / v; $('scale').selectedIndex = 0; view.redraw();
+}
+// ---- úpravy: vždy jen v paměti, do souboru až jako nová kopie
+const count = n => `Vybráno: ${n}`;
+function renderEdit(b, act) {
+  const label = t => el('span', { className: 'result', textContent: t }), m = state.editMode, n = state.picks.size;
+  const go = mode => () => { state.editMode = mode; over.points = []; renderBar(); view.redraw(); };
+  if (m === 'move' || m === 'copy') return b.replaceChildren(label(over.points.length ? 'Klepni, kam to patří' : 'Klepni na výchozí bod'), act('Zadat posun číslem', () => guard(async () => {
+    const t = await askText('Posun na východ a na sever [m]', 'třeba 2,5; -1', true).done; if (!t) return; const v = t.split(/[;\s]+/).filter(Boolean).map(x => Number(x.replace(',', '.')));
+    if (v.length !== 2 || v.some(x => !Number.isFinite(x))) return hint('Napiš dvě čísla oddělená středníkem, třeba 2,5; -1'); await shift(v[0], v[1]);
+  })), act('Zrušit', go('pick')));
+  if (m === 'line') return b.replaceChildren(label(`Hladina ${state.drawLayer}. ` + (over.points.length < 2 ? 'Klepej body čáry.' : 'Bodů: ' + over.points.length)), act('Změnit hladinu', () => guard(async () => { const l = await askLayer(); if (l) { state.drawLayer = l; renderBar(); } })), act('Zpět o bod', () => { over.points.pop(); renderBar(); view.redraw(); }),
+    act('Hotovo', () => guard(() => finishLine(false))), act('Uzavřít', () => guard(() => finishLine(true))), act('Zrušit', go('pick')));
+  if (m === 'text') return b.replaceChildren(label(`Hladina ${state.drawLayer}. Klepni, kde má text začínat.`), act('Změnit hladinu', () => guard(async () => { const l = await askLayer(); if (l) { state.drawLayer = l; renderBar(); } })), act('Zrušit', go('pick')));
+  const draw = mode => () => guard(async () => { if (!state.drawLayer) state.drawLayer = await askLayer(); if (state.drawLayer) go(mode)(); });
+  b.replaceChildren(...(n ? [label(count(n)), act('Posunout', go('move')), act('Kopírovat', go('copy')), act('Hladina', () => guard(async () => { const l = await askLayer(); if (l) await edit({ op: 'layer', layer: l }); })), act('Smazat', () => guard(() => edit({ op: 'delete' }))), act('Zrušit výběr', () => { state.picks = new Set(); applyMarks(); renderBar(); })]
+    : [label('Klepni na prvky, které chceš upravit'), act('Nová čára', draw('line')), act('Nový text', draw('text'))]),
+    ...(state.undo ? [act('Vrátit', () => guard(() => stepBack(true)))] : []), ...(state.redo ? [act('Znovu', () => guard(() => stepBack(false)))] : []), ...(state.dirty ? [act('Uložit kopii DWG', () => guard(saveCopy))] : []));
+  if (state.dirty) b.lastChild.className = 'primary';
+}
+async function refresh(r, handles = []) {
+  Object.assign(state, { undo: r.undo, redo: r.redo, summary: r.summary, dirty: true }); $('title').textContent = state.name + ' (upraveno)';
+  const tool = state.tool; await compileLayout(true); state.tool = tool; state.editMode = 'pick';
+  if (handles.length) state.picks = new Set(await ask('ids', { handles })); applyMarks(); renderBar();
+}
+async function edit(command) {
+  if (!command.handles && state.picks.size) command.handles = await ask('handles', { ids: [...state.picks] });
+  const r = await ask('edit', { command }), why = Object.entries(r.skipped).map(([k, n]) => `${n}× ${k}`).join(', ');
+  if (r.done) await refresh(r, r.handles); if (why) hint('Neupraveno: ' + why + '.', 9000);
+}
+const stepBack = async back => refresh(await ask('step', { back }));
+const shift = (dx, dy) => edit({ op: state.editMode, dx, dy });
+const finishLine = async closed => { if (over.points.length < 2) return hint('Čára potřebuje aspoň dva body.'); await edit({ op: 'line', closed, layer: state.drawLayer, handles: [], points: over.points.map(p => [p[0], p[1]]) }); };
+function askLayer() {
+  const { d, i, list, done } = askText('Hladina', 'Hledat hladinu', false); let picked = '';
+  const show = () => list.replaceChildren(...allLayers().filter(l => fold(l.name).includes(fold(i.value.trim())) && state.summary.layers.some(x => x.name === l.name)).slice(0, 200).map(l => el('button', { type: 'button', textContent: l.name, onclick: () => { picked = l.name; d.close(); } })));
+  i.oninput = show; show(); return done.then(() => picked);
+}
+async function saveCopy() {
+  busy('Ukládám a kontroluji DWG…'); const bytes = await ask('save').finally(() => busy('')), name = state.name.replace(/\.[^.]+$/, '').replace(/ úprava$/, '') + ' úprava.dwg';
+  await recentStore.add(name, bytes.slice().buffer).catch(console.warn); state.dirty = false; renderBar();
+  hint('Kopie je zkontrolovaná. Vyber Uložit do Souborů a pak OneDrive.', 9000); await share(new File([bytes], name, { type: 'application/octet-stream' }));
+}
+async function editTap(x, y) {
+  if (state.editMode === 'pick') { const id = view.pick(x, y); if (id < 0) return; state.picks.has(id) ? state.picks.delete(id) : state.picks.add(id); applyMarks(); return renderBar(); }
+  if (state.editMode === 'text') {
+    const p = over.real(view.toWorld(x, y)), t = await askText('Nový text', 'Obsah textu', true).done; if (!t) return;
+    const h = await askText('Výška textu [m]', 'na papíře 2,5 mm v 1 : 500 je 1,25', true).done, height = Number(h.replace(',', '.')); if (!(height > 0)) return hint('Výška textu musí být kladné číslo.');
+    return edit({ op: 'text', at: [p[0], p[1]], text: t, height, layer: state.drawLayer, handles: [] });
+  }
+  over.addPoint(x, y); renderBar();
+  if ((state.editMode === 'move' || state.editMode === 'copy') && over.points.length === 2) { const [a, b] = over.points; await shift(b[0] - a[0], b[1] - a[1]); }
 }
 function saveNotes() { view.redraw(); noteStore.put(noteKey(), over.notes).catch(e => hint('Poznámky se neuložily: ' + e.message)); }
 function askText(title, placeholder, confirm) {
@@ -334,6 +391,7 @@ function gestures(c) {
 async function tap(x, y) {
   if (!state.info) return;
   if (state.tool === 'measure') { over.addPoint(x, y); renderBar(); return; }
+  if (state.tool === 'edit') return editTap(x, y);
   if (state.tool === 'note') { if (state.noteMode !== 'text') return; const at = over.real(view.toWorld(x, y)).slice(0, 2), h = 15 / view.zoom, t = await askText('Poznámka', 'Text poznámky', true).done; if (t) { over.notes.push({ ink: state.ink, at, h, text: t }); saveNotes(); } return; }
   await select(x, y);
 }
@@ -361,6 +419,7 @@ function main() {
   $('toggle').onclick = () => { const p = $('panel'); p.hidden = !p.hidden; $('toggle').setAttribute('aria-pressed', !p.hidden); };
   for (const b of document.querySelectorAll('nav button')) b.onclick = () => showTab(b.dataset.tab);
   const stage = $('stage'); stage.addEventListener('dragover', e => e.preventDefault()); stage.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) guard(() => openDrawing(f)); });
+  addEventListener('beforeunload', e => { if (state.dirty) e.preventDefault(); });
   renderAll(); guard(reloadFonts); renderRecent();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => hint('Je stažená nová verze. Zavři aplikaci a otevři ji znovu.', 15000), { once: true });

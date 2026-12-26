@@ -138,10 +138,34 @@ index 9aaba52..b7e0604 100644
      s.chars()
          .map(|c| match c as u32 {
 diff --git a/src/render/compile.rs b/src/render/compile.rs
-index b3e78e0..02450ef 100644
+index b3e78e0..172f2b4 100644
 --- a/src/render/compile.rs
 +++ b/src/render/compile.rs
-@@ -2757,7 +2757,7 @@ impl Compiler<'_> {
+@@ -1169,6 +1169,23 @@ impl Compiler<'_> {
+             }
+             EntityType::LwPolyline(poly) => {
+                 if has_width(poly) {
++                    if self.doc.header.fill_mode && !poly.plinegen && self.has_pattern(entity, frame) {
++                        // CADiPad: the pattern starts again in each segment, so
++                        // short ones (a revision cloud) are whole and bare.
++                        let count = poly.vertices.len();
++                        for index in 0..count.saturating_sub(usize::from(!poly.is_closed)) {
++                            let mut step = poly.clone();
++                            step.vertices = vec![poly.vertices[index].clone(), poly.vertices[(index + 1) % count].clone()];
++                            step.is_closed = false;
++                            step.plinegen = true;
++                            let points = world(transform, lwpolyline_points(&step));
++                            let scale = wide_scale(transform, step.normal);
++                            let widths = step_widths(lwpolyline_wide_segments(&step), scale);
++                            let solid = world(transform, lwpolyline_wide_triangles(&step));
++                            self.emit_wide_polyline(&points, &widths, solid, entity, frame, source.clone());
++                        }
++                        return;
++                    }
+                     if self.doc.header.fill_mode {
+                         let points = world(transform, lwpolyline_points(poly));
+                         let scale = wide_scale(transform, poly.normal);
+@@ -2757,7 +2774,7 @@ impl Compiler<'_> {
          if !leader.enable_dogleg {
              return Vec::new();
          }
@@ -150,7 +174,7 @@ index b3e78e0..02450ef 100644
          self.layout_mtext_parts(mtext, &mut laid);
          let (u, v) = mtext_text_axes(mtext);
          // Each run: how far up the text it sits, and where it starts and ends along it.
-@@ -2858,6 +2858,7 @@ impl Compiler<'_> {
+@@ -2858,6 +2875,7 @@ impl Compiler<'_> {
                  let style = self.doc.dim_styles.get(&leader.dimension_style);
                  ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
              }
@@ -158,7 +182,7 @@ index b3e78e0..02450ef 100644
              _ => entity.explode(),
          };
          // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
-@@ -3118,9 +3119,40 @@ impl Compiler<'_> {
+@@ -3118,9 +3136,40 @@ impl Compiler<'_> {
          }
      }
  
@@ -200,7 +224,20 @@ index b3e78e0..02450ef 100644
          self.layout_mtext_parts(mtext, &mut parts);
          let (x_axis, y_axis) = mtext_text_axes(mtext);
          let mut all = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-@@ -3675,12 +3707,30 @@ impl Compiler<'_> {
+@@ -3633,6 +3682,12 @@ impl Compiler<'_> {
+         let marks = self.drawable_marks(marks);
+         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
+         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
++        // A curve shorter than its pattern is drawn whole.
++        let lengths = if polyline_length(points) < lengths.iter().map(|l| l.abs()).sum::<f64>() * (1.0 - 1e-6) {
++            Vec::new()
++        } else {
++            lengths
++        };
+         let has_width = widths.iter().any(|&(from, to)| from > 1e-9 || to > 1e-9);
+         let triangles = if lengths.len() < 2 || !has_width {
+             solid
+@@ -3675,12 +3730,30 @@ impl Compiler<'_> {
                  .into_iter()
                  .map(|curve| transform_curve(transform, curve))
                  .collect();
@@ -231,7 +268,7 @@ index b3e78e0..02450ef 100644
      fn emit_polyline2d(
          &mut self,
          poly: &crate::entities::Polyline2D,
-@@ -3690,7 +3740,16 @@ impl Compiler<'_> {
+@@ -3690,7 +3763,16 @@ impl Compiler<'_> {
          source: EntityRef,
      ) {
          let points = world(transform, polyline2d_points(poly));

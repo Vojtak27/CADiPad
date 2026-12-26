@@ -2,6 +2,7 @@
 //! dotazy na vlastnosti prvků. Nic neposílá ani neukládá.
 
 pub mod bim;
+mod edit;
 mod sheet;
 mod text;
 
@@ -35,6 +36,8 @@ pub struct Cad {
     fills: Vec<u8>,
     texts: Vec<u8>,
     lines: Vec<u8>,
+    past: Vec<CadDocument>,
+    future: Vec<CadDocument>,
 }
 
 #[wasm_bindgen]
@@ -65,6 +68,8 @@ impl Cad {
         self.doc = None;
         self.bim.clear();
         self.xrefs.clear();
+        self.past.clear();
+        self.future.clear();
         self.release();
         let doc = if bytes.starts_with(b"AC10") {
             DwgReader::from_stream(Cursor::new(bytes)).read().map_err(|e| JsError::new(&e.to_string()))?
@@ -260,11 +265,11 @@ impl Cad {
         self.lines = Vec::new();
     }
 
-    fn bim_of(&self, entity: &EntityType) -> Option<&bim::BimData> {
+    pub(crate) fn bim_of(&self, entity: &EntityType) -> Option<&bim::BimData> {
         entity.common().reactors.iter().find_map(|h| self.bim.get(&h.value()))
     }
 
-    fn summary(&self) -> Json {
+    pub(crate) fn summary(&self) -> Json {
         let doc = self.doc.as_ref().unwrap();
         #[derive(Default)]
         struct Sum {
@@ -668,7 +673,7 @@ pub(crate) fn hex(c: Color) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn is_body(e: &EntityType) -> bool {
+pub(crate) fn is_body(e: &EntityType) -> bool {
     matches!(e, EntityType::Solid3D(_) | EntityType::Body(_) | EntityType::Surface(_) | EntityType::Mesh(_))
 }
 

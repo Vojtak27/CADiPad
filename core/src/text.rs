@@ -69,7 +69,11 @@ pub fn substitute_fonts(doc: &mut CadDocument, own: &[(String, Vec<u8>)]) -> Vec
         if used.contains(&style.name.to_lowercase()) && !wanted.is_empty() && !missing.contains(&wanted) {
             missing.push(wanted);
         }
-        style.font_file = if truetype { SANS_NAME } else { NARROW_NAME }.into();
+        let slim = [&style.font_file, &style.true_type_font].iter().any(|n| {
+            let n = n.to_lowercase();
+            n.contains("narrow") || n.starts_with("arialn") || n.contains("isocp") || n.contains("condensed")
+        });
+        style.font_file = if truetype && !slim { SANS_NAME } else { NARROW_NAME }.into();
         style.true_type_font.clear();
         style.big_font_file.clear();
     }
