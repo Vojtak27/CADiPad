@@ -125,6 +125,7 @@ function renderItem() {
     kids.push(rows([['Hladina', i.layer], ['Barva', i.color ?? 'dle hladiny' + (i.layerColor ? ' ' + i.layerColor : '')],
       ['Typ čáry', /^bylayer$/i.test(i.linetype ?? '') ? 'dle hladiny' + (i.layerLinetype ? ' (' + i.layerLinetype + ')' : '') : i.linetype],
       ['Tloušťka čáry', i.lineweight == null ? 'dle hladiny' : num(i.lineweight) + ' mm'], ['Handle', i.handle], ...(i.geometry ?? [])]));
+    if (i.inViewport?.length) kids.push(el('h2', { textContent: 'Hladina v tomhle výřezu' }), rows(i.inViewport));
     if (i.attributes?.length) kids.push(el('h2', { textContent: 'Atributy bloku' }), rows(i.attributes));
     if (i.bim) {
       if (!i.bim.complete) kids.push(el('p', { className: 'warn', textContent: 'Vlastnosti se nepodařilo přečíst celé. Níže jsou jen nalezené texty.' }));
@@ -181,6 +182,10 @@ async function select(x, y) {
   if (!state.info) return; const id = view.pick(x, y); state.selected = id; applyMarks();
   const item = id < 0 ? null : await ask('info', { id }); if (state.selected !== id) return;
   if (item && !state.three) { const s = view.snap(x, y, 14), p = s.kind === 'free' ? null : over.real(s.p); if (p && !state.layout) item.geometry = [...(item.geometry ?? []), ['Klepnutý bod X', p[0]], ['Klepnutý bod Y', p[1]], ...(Math.abs(p[2]) > 1e-6 ? [['Klepnutý bod výška', p[2]]] : [])]; }
+  if (item && state.layout && state.info.sheet) {
+    const w = view.toWorld(x, y), sh = state.info.sheet, at = sh.viewports.map((v, k) => [v, sh.overrides[k]]).filter(([v]) => Math.abs(w[0] - v[0]) <= v[2] / 2 && Math.abs(w[1] - v[1]) <= v[3] / 2).sort((a, b) => a[0][2] * a[0][3] - b[0][2] * b[0][3])[0], o = at?.[1]?.[item.layer];
+    if (o) item.inViewport = [o.linetype && ['Typ čáry', o.linetype], o.color && ['Barva', o.color], o.lineweight != null && ['Tloušťka čáry', num(o.lineweight) + ' mm']].filter(Boolean);
+  }
   state.item = item; renderItem(); if (item) showTab('item');
 }
 

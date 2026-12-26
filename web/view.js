@@ -46,7 +46,7 @@ void main(){
   float m=texelFetch(marks, ivec2(int(id)%1024, int(id)/1024), 0).a; if(m>.9) w+=2.*unit;
   vec2 corner=vec2(float(gl_VertexID&1), float(gl_VertexID>>1)*2.-1.);
   gl_Position=mix(p,q,corner.x);
-  gl_Position.xy+=(vec2(-d.y,d.x)*corner.y+d*(corner.x*2.-1.)*.5)*w/size;
+  gl_Position.xy+=(vec2(-d.y,d.x)*corner.y+d*(corner.x*2.-1.)*.5*(1.-(corner.x<.5?style.y:style.z)))*w/size;
   vColor=picking>.5?idColor(id,128.):shade(color,style.w*255.,id,s);
 }`;
 const FRAG = `#version 300 es

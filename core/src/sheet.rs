@@ -1,9 +1,9 @@
 //! Papírový list: rozměr papíru, výřezy a tiskové styly (CTB).
 
 use acadrust::entities::EntityType;
-use acadrust::objects::{Layout, ObjectType};
+use acadrust::objects::{KnownXRecordKind, Layout, ObjectType, XRecordValue};
 use acadrust::plot_style::PlotStyleTable;
-use acadrust::types::{Color, LineWeight, Vector3};
+use acadrust::types::{Color, Handle, LineWeight, Transparency, Vector3};
 use acadrust::CadDocument;
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
@@ -16,13 +16,21 @@ pub struct Page {
     pub plot_style: String,
     /// Střed, šířka, výška a měřítko (jednotky listu na jednotku modelu).
     viewports: Vec<[f64; 5]>,
+    pub handles: Vec<Handle>,
+    pub block: Handle,
 }
 
 impl Page {
-    pub fn json(&self, o: Vector3) -> Json {
+    pub fn json(&self, o: Vector3, changed: &HashMap<Handle, HashMap<String, Override>>) -> Json {
         json!({
             "rect": self.rect.map(|r| [r[0] - o.x, r[1] - o.y, r[2] - o.x, r[3] - o.y]),
             "sizeMm": self.size_mm, "unitsPerMm": self.units_per_mm, "plotStyle": self.plot_style,
+            "overrides": self.handles.iter().map(|h| changed.get(h).map(|set| {
+                set.iter().map(|(name, o)| (name.clone(), json!({
+                    "linetype": o.linetype, "color": o.color.map(crate::hex),
+                    "lineweight": o.weight.and_then(|w| match w { LineWeight::Value(v) => Some(f64::from(v) / 100.0), _ => None }),
+                }))).collect::<serde_json::Map<_, _>>()
+            })).collect::<Vec<_>>(),
             "viewports": self.viewports.iter().map(|v| [v[0] - o.x, v[1] - o.y, v[2], v[3], v[4]]).collect::<Vec<_>>(),
         })
     }
@@ -77,42 +85,142 @@ pub fn page(doc: &CadDocument, name: &str) -> Option<Page> {
         None
     };
     let block = doc.block_records.iter().find(|r| r.handle == l.block_record).map(|r| r.name.clone());
-    let viewports = block
+    let (viewports, handles) = block
         .iter()
         .flat_map(|b| doc.entities_in_block(b))
         .filter_map(|e| match e {
             EntityType::Viewport(v) if v.id != 1 && v.view_height.abs() > 1e-9 => {
-                Some([v.center.x, v.center.y, v.width, v.height, v.height / v.view_height])
+                Some(([v.center.x, v.center.y, v.width, v.height, v.height / v.view_height], v.common.handle))
             }
             _ => None,
         })
-        .collect();
-    Some(Page { rect, size_mm: size, units_per_mm: upm, plot_style: l.plot_style_sheet.clone(), viewports })
+        .unzip();
+    Some(Page { handles, block: l.block_record, rect, size_mm: size, units_per_mm: upm, plot_style: l.plot_style_sheet.clone(), viewports })
 }
 
-/// Přebarví výkres podle tiskového stylu. Vrací název stylu, který chybí.
-pub fn apply_plot_style(doc: &mut CadDocument, wanted: &str, mode: &str, files: &[(String, Vec<u8>)]) -> Option<String> {
-    let short = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_lowercase();
-    let name = short(wanted);
-    let own = files.iter().find(|(n, _)| !name.is_empty() && short(n) == name).and_then(|(n, b)| PlotStyleTable::from_bytes(n.as_str(), b).ok());
-    let (table, mono) = match mode {
-        "color" => return None,
-        "mono" => (own, true),
-        _ => match own {
-            Some(t) if !t.is_stb => (Some(t), false),
-            _ if name == "monochrome.ctb" => (None, true),
-            _ if name.is_empty() || name == "acad.ctb" || name == "none" => return None,
-            _ => return Some(wanted.to_string()),
-        },
-    };
-    let table = table.filter(|t| !t.is_stb);
-    let pen = |color: Color| -> (Option<Color>, Option<LineWeight>) {
+/// Vlastnosti hladiny platné jen v jednom výřezu.
+#[derive(Default, Clone)]
+pub struct Override {
+    linetype: Option<String>,
+    color: Option<Color>,
+    weight: Option<LineWeight>,
+    transparency: Option<Transparency>,
+}
+
+/// Přepisy hladin podle výřezu: výřez -> (hladina, přepis).
+pub fn overrides(doc: &CadDocument) -> HashMap<Handle, HashMap<String, Override>> {
+    let mut out: HashMap<Handle, HashMap<String, Override>> = HashMap::new();
+    for layer in doc.layers.iter() {
+        let kinds = [
+            KnownXRecordKind::LayerViewportLinetypeOverride,
+            KnownXRecordKind::LayerViewportColorOverride,
+            KnownXRecordKind::LayerViewportLineweightOverride,
+            KnownXRecordKind::LayerViewportAlphaOverride,
+        ];
+        for kind in kinds {
+            for (viewport, value) in doc.layer_viewport_overrides(layer.handle, kind) {
+                let mut o = Override::default();
+                match (kind, value) {
+                    (KnownXRecordKind::LayerViewportLinetypeOverride, XRecordValue::Handle(h)) => {
+                        o.linetype = doc.line_types.iter().find(|l| l.handle == h).map(|l| l.name.clone());
+                    }
+                    (KnownXRecordKind::LayerViewportColorOverride, XRecordValue::Int32(v)) => o.color = packed_color(v),
+                    (KnownXRecordKind::LayerViewportLineweightOverride, XRecordValue::Int32(v)) => {
+                        o.weight = i16::try_from(v).ok().map(LineWeight::from_value);
+                    }
+                    (KnownXRecordKind::LayerViewportAlphaOverride, XRecordValue::Int32(v)) => {
+                        o.transparency = Some(Transparency::from_alpha_value(v as u32));
+                    }
+                    _ => {}
+                }
+                let slot = out.entry(viewport).or_default().entry(layer.name.clone()).or_default();
+                slot.linetype = o.linetype.or(slot.linetype.take());
+                slot.color = o.color.or(slot.color.take());
+                slot.weight = o.weight.or(slot.weight.take());
+                slot.transparency = o.transparency.or(slot.transparency.take());
+            }
+        }
+    }
+    out
+}
+
+/// Barva s druhem v horním bajtu: C3 je index ACI, C2 (nebo 0) RGB.
+fn packed_color(v: i32) -> Option<Color> {
+    match (v as u32) >> 24 {
+        0xC3 => Some(Color::from_index((v & 0xFF) as i16)),
+        0xC2 | 0 => Some(Color::from_true_color_value(v)),
+        _ => None,
+    }
+}
+
+pub fn apply_overrides(doc: &mut CadDocument, set: &HashMap<String, Override>, pens: &Pens) {
+    for l in doc.layers.iter_mut() {
+        let Some(o) = set.get(&l.name) else { continue };
+        if let Some(t) = &o.linetype {
+            l.line_type.clone_from(t);
+        }
+        if let Some(w) = o.weight {
+            l.line_weight = w;
+        }
+        if let Some(t) = o.transparency {
+            l.transparency = t;
+        }
+        if let Some(c) = o.color {
+            let (color, weight) = pens.pen(c);
+            l.color = color.unwrap_or(c);
+            if let Some(w) = weight {
+                l.line_weight = w;
+            }
+        }
+    }
+}
+
+/// V listu nechá jen vybrané prvky.
+pub fn keep_only(doc: &mut CadDocument, block: Handle, keep: impl Fn(Handle) -> bool) {
+    if let Some(r) = doc.block_records.iter_mut().find(|r| r.handle == block) {
+        r.entity_handles.retain(|h| keep(*h));
+    }
+}
+
+/// Tiskový styl převedený na barvy a tloušťky.
+#[derive(Default)]
+pub struct Pens {
+    table: Option<PlotStyleTable>,
+    mono: bool,
+    active: bool,
+}
+
+impl Pens {
+    /// Druhá hodnota je název stylu, který výkres chce a uživatel ho nemá.
+    pub fn new(wanted: &str, mode: &str, files: &[(String, Vec<u8>)]) -> (Self, Option<String>) {
+        let short = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_lowercase();
+        let name = short(wanted);
+        let own = files
+            .iter()
+            .find(|(n, _)| !name.is_empty() && short(n) == name)
+            .and_then(|(n, b)| PlotStyleTable::from_bytes(n.as_str(), b).ok())
+            .filter(|t| !t.is_stb);
+        match mode {
+            "color" => (Self::default(), None),
+            "mono" => (Self { table: own, mono: true, active: true }, None),
+            _ if own.is_some() => (Self { table: own, mono: false, active: true }, None),
+            _ if name == "monochrome.ctb" => (Self { table: None, mono: true, active: true }, None),
+            _ if name.is_empty() || name == "acad.ctb" || name == "none" => (Self::default(), None),
+            _ => (Self::default(), Some(wanted.to_string())),
+        }
+    }
+
+    fn pen(&self, color: Color) -> (Option<Color>, Option<LineWeight>) {
+        let (table, mono) = (self.table.as_ref(), self.mono);
+        if !self.active {
+            return (None, None);
+        }
         let Some(aci) = color.index().and_then(|i| u8::try_from(i).ok()) else {
             let black = mono && color.true_color_rgb().is_some();
             return (black.then_some(Color::Rgb { r: 0, g: 0, b: 0 }), None);
         };
-        let base = if mono { Some([0.0; 3]) } else { table.as_ref().and_then(|t| t.resolve_color(aci)) };
-        let screen = table.as_ref().map_or(1.0, |t| t.resolve_screening(aci));
+        let base = if mono { Some([0.0; 3]) } else { table.and_then(|t| t.resolve_color(aci)) };
+        let screen = table.map_or(1.0, |t| t.resolve_screening(aci));
         let base = base.or_else(|| {
             (screen < 1.0).then(|| color.rgb().map_or([0.0; 3], |(r, g, b)| if aci == 7 { [0.0; 3] } else { [r, g, b].map(|c| f32::from(c) / 255.0) }))
         });
@@ -120,12 +228,19 @@ pub fn apply_plot_style(doc: &mut CadDocument, wanted: &str, mode: &str, files: 
             let [r, g, b] = c.map(|c| ((1.0 - (1.0 - c) * screen) * 255.0).round() as u8);
             Color::Rgb { r, g, b }
         });
-        let weight = table.as_ref().and_then(|t| t.resolve_lineweight(aci)).map(|mm| LineWeight::Value((mm * 100.0).round() as i16));
+        let weight = table.and_then(|t| t.resolve_lineweight(aci)).map(|mm| LineWeight::Value((mm * 100.0).round() as i16));
         (color, weight)
-    };
+    }
+}
+
+/// Přebarví výkres podle tiskového stylu.
+pub fn apply_plot_style(doc: &mut CadDocument, pens: &Pens) {
+    if !pens.active {
+        return;
+    }
     let mut layer_pen: HashMap<String, Option<LineWeight>> = HashMap::new();
     for l in doc.layers.iter_mut() {
-        let (color, weight) = pen(l.color);
+        let (color, weight) = pens.pen(l.color);
         if let Some(c) = color {
             l.color = c;
         }
@@ -143,7 +258,7 @@ pub fn apply_plot_style(doc: &mut CadDocument, wanted: &str, mode: &str, files: 
             }
             continue;
         }
-        let (color, weight) = pen(c.color);
+        let (color, weight) = pens.pen(c.color);
         if let Some(x) = color {
             c.color = x;
         }
@@ -151,5 +266,4 @@ pub fn apply_plot_style(doc: &mut CadDocument, wanted: &str, mode: &str, files: 
             c.line_weight = w;
         }
     }
-    None
 }

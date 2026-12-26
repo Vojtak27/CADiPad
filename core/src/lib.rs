@@ -99,11 +99,14 @@ impl Cad {
             view.header.linetype_scale *= ltscale;
         }
         let page = if model { None } else { sheet::page(doc, &layout) };
-        let mut missing_plot = None;
+        let (mut pens, mut missing_plot) = (sheet::Pens::default(), None);
+        let changed = if model { HashMap::new() } else { sheet::overrides(doc) };
         if let Some(page) = &page {
             // Na papíře platí tloušťky, i když je ve výkresu jejich zobrazení vypnuté.
             view.header.lineweight_display = true;
-            missing_plot = sheet::apply_plot_style(&mut view, &page.plot_style, &plot, &self.fonts);
+            let (p, missing) = sheet::Pens::new(&page.plot_style, &plot, &self.fonts);
+            sheet::apply_plot_style(&mut view, &p);
+            (pens, missing_plot) = (p, missing);
         }
         let mut options = CompileOptions {
             font_files,
@@ -121,13 +124,32 @@ impl Cad {
             },
             ..Default::default()
         };
-        let mut scene = compile(&view, &options);
+        // Výřez s vlastními hladinami se kreslí zvlášť z výkresu s přepsanými hladinami.
+        let render = |view: &CadDocument, options: &CompileOptions| -> Scene {
+            let Some(page) = &page else { return compile(view, options) };
+            let special: Vec<Handle> = page.handles.iter().copied().filter(|h| changed.contains_key(h)).collect();
+            if special.is_empty() {
+                return compile(view, options);
+            }
+            let mut base = view.clone();
+            sheet::keep_only(&mut base, page.block, |h| !special.contains(&h));
+            let mut out = compile(&base, options);
+            drop(base);
+            for viewport in special.iter().rev() {
+                let mut one = view.clone();
+                sheet::keep_only(&mut one, page.block, |h| h == *viewport);
+                sheet::apply_overrides(&mut one, &changed[viewport], &pens);
+                out = stack(compile(&one, options), out);
+            }
+            out
+        };
+        let mut scene = render(&view, &options);
         let truncated = |s: &Scene| s.skipped.iter().any(|x| x.reason == VERTEX_BUDGET_EXCEEDED);
         let mut simplified = false;
         if truncated(&scene) {
             // Příliš mnoho čárek: raději celý výkres plnými čarami než jeho část.
             options.linetypes = Some(false);
-            scene = compile(&view, &options);
+            scene = render(&view, &options);
             simplified = true;
         }
         drop(view);
@@ -145,7 +167,7 @@ impl Cad {
         }
         info["missingFonts"] = json!(fonts);
         info["missingPlotStyle"] = json!(missing_plot);
-        info["sheet"] = page.map_or(Json::Null, |p| p.json(self.origin));
+        info["sheet"] = page.map_or(Json::Null, |p| p.json(self.origin, &changed));
         info["skipped"] = json!(skipped);
         info["fallbacks"] = json!(scene.fallback_kinds());
         info["pictures"] = json!(scene.pictures.len());
@@ -368,7 +390,7 @@ impl Cad {
         let mut zs: Vec<f64> = Vec::new();
         let total: usize = scene.strokes.len() + scene.fills.len() + scene.glyphs.len();
         let step = total / 20_000 + 1;
-        let probes = (scene.strokes.iter().filter(|s| s.path != DrawPath::Infinite).filter_map(|s| s.points.first()))
+        let probes = (scene.strokes.iter().filter(|s| s.path != DrawPath::Infinite).flat_map(|s| s.points.first().into_iter().chain(s.points.last())))
             .chain(scene.fills.iter().filter_map(|f| f.triangles.first()))
             .chain(scene.glyphs.iter().map(|g| &g.anchor));
         for p in probes.step_by(step).filter(|p| finite(p)) {
@@ -379,7 +401,9 @@ impl Cad {
         let quantiles = |v: &mut Vec<f64>| {
             v.sort_by(f64::total_cmp);
             let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q).max(0.0) as usize).copied().unwrap_or(0.0);
-            [at(0.005), at(0.5), at(0.995)]
+            // Odlehlé prvky se dají poznat jen z většího počtu bodů.
+            let tail = if v.len() < 400 { 0.0 } else { 0.005 };
+            [at(tail), at(0.5), at(1.0 - tail)]
         };
         let (qx, qy, qz) = (quantiles(&mut xs), quantiles(&mut ys), quantiles(&mut zs));
         let origin = Vector3::new(qx[1].round(), qy[1].round(), qz[1].round());
@@ -424,19 +448,21 @@ impl Cad {
             let points = if sampled.is_empty() { &s.points } else { &sampled };
             let n = points.len();
             let infinite = s.path == DrawPath::Infinite;
-            let mut segment = |a: Vector3, b: Vector3| {
+            // Volné konce se kreslí rovně, jinak by tlustá čára zalila mezery typu čáry.
+            let round = s.closed && n > 2;
+            let mut segment = |a: Vector3, b: Vector3, free: [bool; 2]| {
                 if finite(&a) && finite(&b) {
-                    p.segment(&mut self.lines, a, b, s.style.rgb, s.style.opacity, flags, width, id, layer, s.order, !infinite);
+                    p.segment(&mut self.lines, a, b, s.style.rgb, s.style.opacity, flags, width, free, id, layer, s.order, !infinite);
                 }
             };
             if n == 1 {
-                segment(points[0], points[0]);
+                segment(points[0], points[0], [false; 2]);
             }
-            for w in points.windows(2) {
-                segment(w[0], w[1]);
+            for (i, w) in points.windows(2).enumerate() {
+                segment(w[0], w[1], [i == 0 && !round && !s.dot, i + 2 == n && !round && !s.dot]);
             }
             if s.closed && n > 2 && points[n - 1] != points[0] {
-                segment(points[n - 1], points[0]);
+                segment(points[n - 1], points[0], [false; 2]);
             }
         }
         let mut faces = text::Faces::new(&scene.fonts);
@@ -529,11 +555,11 @@ impl Packer {
         out.extend_from_slice(&order.to_le_bytes());
     }
     #[allow(clippy::too_many_arguments)]
-    fn segment(&mut self, out: &mut Vec<u8>, a: Vector3, b: Vector3, rgb: [u8; 3], opacity: f32, flags: u8, width: u8, id: u32, layer: u32, order: u32, bounds: bool) {
+    fn segment(&mut self, out: &mut Vec<u8>, a: Vector3, b: Vector3, rgb: [u8; 3], opacity: f32, flags: u8, width: u8, free: [bool; 2], id: u32, layer: u32, order: u32, bounds: bool) {
         self.point(out, a, bounds);
         self.point(out, b, bounds);
         out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (opacity.clamp(0.0, 1.0) * 255.0) as u8]);
-        out.extend_from_slice(&[width, 0, 0, flags]);
+        out.extend_from_slice(&[width, u8::from(free[0]) * 255, u8::from(free[1]) * 255, flags]);
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&layer.to_le_bytes());
         out.extend_from_slice(&order.to_le_bytes());
@@ -575,6 +601,32 @@ fn smooth(curves: &[Curve]) -> Vec<Vector3> {
     out
 }
 
+/// Spojí dvě scény; `top` leží nad `under`.
+fn stack(mut under: Scene, top: Scene) -> Scene {
+    let last = (under.strokes.iter().map(|s| s.order))
+        .chain(under.fills.iter().map(|f| f.order))
+        .chain(under.glyphs.iter().map(|g| g.order))
+        .max()
+        .unwrap_or(0);
+    under.strokes.extend(top.strokes.into_iter().map(|mut s| { s.order += last; s }));
+    under.fills.extend(top.fills.into_iter().map(|mut f| { f.order += last; f }));
+    under.glyphs.extend(top.glyphs.into_iter().map(|mut g| { g.order += last; g }));
+    under.pictures.extend(top.pictures);
+    under.fallbacks.extend(top.fallbacks);
+    under.skipped.extend(top.skipped);
+    for f in top.fonts {
+        if !under.fonts.iter().any(|(n, _)| *n == f.0) {
+            under.fonts.push(f);
+        }
+    }
+    for f in top.missing_fonts {
+        if !under.missing_fonts.contains(&f) {
+            under.missing_fonts.push(f);
+        }
+    }
+    under
+}
+
 fn is_ttf(b: &[u8]) -> bool {
     b.starts_with(&[0, 1, 0, 0]) || b.starts_with(b"OTTO") || b.starts_with(b"true")
 }
@@ -583,7 +635,7 @@ fn finite(p: &Vector3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
-fn hex(c: Color) -> String {
+pub(crate) fn hex(c: Color) -> String {
     let (r, g, b) = c.rgb().unwrap_or((255, 255, 255));
     format!("#{r:02x}{g:02x}{b:02x}")
 }
