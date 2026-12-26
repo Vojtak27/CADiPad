@@ -1,0 +1,155 @@
+//! Papírový list: rozměr papíru, výřezy a tiskové styly (CTB).
+
+use acadrust::entities::EntityType;
+use acadrust::objects::{Layout, ObjectType};
+use acadrust::plot_style::PlotStyleTable;
+use acadrust::types::{Color, LineWeight, Vector3};
+use acadrust::CadDocument;
+use serde_json::{json, Value as Json};
+use std::collections::HashMap;
+
+pub struct Page {
+    /// Papír v jednotkách listu; `None`, když ho výkres neuvádí.
+    rect: Option<[f64; 4]>,
+    size_mm: [f64; 2],
+    units_per_mm: f64,
+    pub plot_style: String,
+    /// Střed, šířka, výška a měřítko (jednotky listu na jednotku modelu).
+    viewports: Vec<[f64; 5]>,
+}
+
+impl Page {
+    pub fn json(&self, o: Vector3) -> Json {
+        json!({
+            "rect": self.rect.map(|r| [r[0] - o.x, r[1] - o.y, r[2] - o.x, r[3] - o.y]),
+            "sizeMm": self.size_mm, "unitsPerMm": self.units_per_mm, "plotStyle": self.plot_style,
+            "viewports": self.viewports.iter().map(|v| [v[0] - o.x, v[1] - o.y, v[2], v[3], v[4]]).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn layout<'a>(doc: &'a CadDocument, name: &str) -> Option<&'a Layout> {
+    doc.objects.values().find_map(|o| match o {
+        ObjectType::Layout(l) if l.name.eq_ignore_ascii_case(name) => Some(&**l),
+        _ => None,
+    })
+}
+
+pub fn page(doc: &CadDocument, name: &str) -> Option<Page> {
+    let l = layout(doc, name)?;
+    let turned = l.plot_rotation.rem_euclid(2) == 1;
+    let size = if turned { [l.paper_height, l.paper_width] } else { [l.paper_width, l.paper_height] };
+    let per_unit = if l.plot_paper_units == 0 { 25.4 } else { 1.0 };
+    let (num, den) = (l.plot_scale_numerator, l.plot_scale_denominator);
+    let mut upm = if num > 0.0 && den > 0.0 { den / num / per_unit } else { 1.0 };
+    let window = [l.plot_window_min_x, l.plot_window_min_y, l.plot_window_max_x, l.plot_window_max_y];
+    let (ww, wh) = (window[2] - window[0], window[3] - window[1]);
+    let known = size[0] > 1.0 && size[1] > 1.0;
+    let rect = if l.plot_type == 4 && ww > 1e-6 && wh > 1e-6 {
+        if known {
+            if l.plot_scale_type == 0 {
+                upm = (ww / size[0]).max(wh / size[1]);
+            }
+            // Tištěné okno leží na papíře; posun okna od kraje výkres uvádí různě, proto na střed.
+            let (w, h) = ((size[0] * upm).max(ww), (size[1] * upm).max(wh));
+            let (cx, cy) = ((window[0] + window[2]) / 2.0, (window[1] + window[3]) / 2.0);
+            Some([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0])
+        } else {
+            Some(window)
+        }
+    } else if known {
+        let (w, h) = (size[0] * upm, size[1] * upm);
+        let (a, b) = (l.min_limits, l.max_limits);
+        let close = |x: f64, y: f64| (x - y).abs() < 0.02 * y.abs();
+        let (x, y) = if close(b.0 - a.0, w) && close(b.1 - a.1, h) {
+            a
+        } else {
+            let m = match l.plot_rotation.rem_euclid(4) {
+                1 => (l.plot_margin_top, l.plot_margin_left),
+                2 => (l.plot_margin_right, l.plot_margin_top),
+                3 => (l.plot_margin_bottom, l.plot_margin_right),
+                _ => (l.plot_margin_left, l.plot_margin_bottom),
+            };
+            (-(m.0 + l.plot_origin_x) * upm, -(m.1 + l.plot_origin_y) * upm)
+        };
+        Some([x, y, x + w, y + h])
+    } else {
+        None
+    };
+    let block = doc.block_records.iter().find(|r| r.handle == l.block_record).map(|r| r.name.clone());
+    let viewports = block
+        .iter()
+        .flat_map(|b| doc.entities_in_block(b))
+        .filter_map(|e| match e {
+            EntityType::Viewport(v) if v.id != 1 && v.view_height.abs() > 1e-9 => {
+                Some([v.center.x, v.center.y, v.width, v.height, v.height / v.view_height])
+            }
+            _ => None,
+        })
+        .collect();
+    Some(Page { rect, size_mm: size, units_per_mm: upm, plot_style: l.plot_style_sheet.clone(), viewports })
+}
+
+/// Přebarví výkres podle tiskového stylu. Vrací název stylu, který chybí.
+pub fn apply_plot_style(doc: &mut CadDocument, wanted: &str, mode: &str, files: &[(String, Vec<u8>)]) -> Option<String> {
+    let short = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_lowercase();
+    let name = short(wanted);
+    let own = files.iter().find(|(n, _)| !name.is_empty() && short(n) == name).and_then(|(n, b)| PlotStyleTable::from_bytes(n.as_str(), b).ok());
+    let (table, mono) = match mode {
+        "color" => return None,
+        "mono" => (own, true),
+        _ => match own {
+            Some(t) if !t.is_stb => (Some(t), false),
+            _ if name == "monochrome.ctb" => (None, true),
+            _ if name.is_empty() || name == "acad.ctb" || name == "none" => return None,
+            _ => return Some(wanted.to_string()),
+        },
+    };
+    let table = table.filter(|t| !t.is_stb);
+    let pen = |color: Color| -> (Option<Color>, Option<LineWeight>) {
+        let Some(aci) = color.index().and_then(|i| u8::try_from(i).ok()) else {
+            let black = mono && color.true_color_rgb().is_some();
+            return (black.then_some(Color::Rgb { r: 0, g: 0, b: 0 }), None);
+        };
+        let base = if mono { Some([0.0; 3]) } else { table.as_ref().and_then(|t| t.resolve_color(aci)) };
+        let screen = table.as_ref().map_or(1.0, |t| t.resolve_screening(aci));
+        let base = base.or_else(|| {
+            (screen < 1.0).then(|| color.rgb().map_or([0.0; 3], |(r, g, b)| if aci == 7 { [0.0; 3] } else { [r, g, b].map(|c| f32::from(c) / 255.0) }))
+        });
+        let color = base.map(|c| {
+            let [r, g, b] = c.map(|c| ((1.0 - (1.0 - c) * screen) * 255.0).round() as u8);
+            Color::Rgb { r, g, b }
+        });
+        let weight = table.as_ref().and_then(|t| t.resolve_lineweight(aci)).map(|mm| LineWeight::Value((mm * 100.0).round() as i16));
+        (color, weight)
+    };
+    let mut layer_pen: HashMap<String, Option<LineWeight>> = HashMap::new();
+    for l in doc.layers.iter_mut() {
+        let (color, weight) = pen(l.color);
+        if let Some(c) = color {
+            l.color = c;
+        }
+        if let Some(w) = weight {
+            l.line_weight = w;
+        }
+        layer_pen.insert(l.name.to_lowercase(), weight);
+    }
+    for e in doc.entities_mut() {
+        let c = e.common_mut();
+        if matches!(c.color, Color::ByLayer) {
+            // Tisková tloušťka patří k barvě a přebíjí tloušťku prvku.
+            if layer_pen.get(&c.layer.to_lowercase()).is_some_and(Option::is_some) {
+                c.line_weight = LineWeight::ByLayer;
+            }
+            continue;
+        }
+        let (color, weight) = pen(c.color);
+        if let Some(x) = color {
+            c.color = x;
+        }
+        if let Some(w) = weight {
+            c.line_weight = w;
+        }
+    }
+    None
+}

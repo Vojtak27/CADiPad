@@ -32,6 +32,11 @@ pub fn cap_height_font(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+pub fn is_plot_style(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.ends_with(".ctb") || n.ends_with(".stb")
+}
+
 fn stem(name: &str) -> String {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
     file.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(file)
@@ -56,7 +61,7 @@ pub fn substitute_fonts(doc: &mut CadDocument, own: &[(String, Vec<u8>)]) -> Vec
             continue; // značky v typech čar nahradit písmenem nelze
         }
         let names = [&style.font_file, &style.true_type_font];
-        if names.iter().any(|n| !n.is_empty() && own.iter().any(|(o, _)| stem(o) == stem(n))) {
+        if names.iter().any(|n| !n.is_empty() && own.iter().any(|(o, _)| !is_plot_style(o) && stem(o) == stem(n))) {
             continue;
         }
         let wanted = names.into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();

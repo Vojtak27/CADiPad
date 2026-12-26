@@ -3,7 +3,8 @@
 Prohlížeč výkresů DWG a DXF pro iPad, včetně negrafických (BIM) vlastností z BricsCADu.
 
 - Výkres se zpracuje přímo v zařízení. Aplikace nemá server, měření návštěvnosti ani cizí skripty.
-- Výkresy jen čte, nic v nich nemění.
+- Výkresy jen čte, nic v nich nemění. Poznámky ukládá zvlášť a umí je předat jako DXF.
+- Umí listy s tiskovými styly, měření, hledání textů, polohu v S-JTSK a obarvení podle BIM vlastností.
 - Vlastní písma SHX a TTF si uživatel nahraje v aplikaci. Zůstávají v jeho zařízení a do repozitáře nepatří.
 
 ## Složení

@@ -2,6 +2,7 @@
 //! dotazy na vlastnosti prvků. Nic neposílá ani neukládá.
 
 pub mod bim;
+mod sheet;
 mod text;
 
 use acadrust::entities::EntityType;
@@ -30,6 +31,7 @@ pub struct Cad {
     xrefs: Vec<(String, Vec<u8>)>,
     bim: HashMap<u64, bim::BimData>,
     ids: Vec<Handle>,
+    origin: Vector3,
     fills: Vec<u8>,
     texts: Vec<u8>,
     lines: Vec<u8>,
@@ -85,13 +87,24 @@ impl Cad {
     }
 
     /// Připraví geometrii modelu (`""`) nebo pojmenovaného rozvržení.
-    pub fn compile(&mut self, layout: String) -> Result<String, JsError> {
+    /// `plot`: `auto` podle tiskového nastavení listu, `mono` černobíle, `color` barvy výkresu.
+    pub fn compile(&mut self, layout: String, plot: String, ltscale: f64) -> Result<String, JsError> {
         let doc = self.doc.as_ref().ok_or_else(|| JsError::new("není otevřený výkres"))?;
         let mut view = doc.clone();
         let missing = text::substitute_fonts(&mut view, &self.fonts);
-        let mut font_files = self.fonts.clone();
+        let mut font_files: Vec<_> = self.fonts.iter().filter(|(n, _)| !text::is_plot_style(n)).cloned().collect();
         font_files.extend(text::builtin_fonts());
         let model = layout.is_empty();
+        if ltscale.is_finite() && ltscale > 0.0 {
+            view.header.linetype_scale *= ltscale;
+        }
+        let page = if model { None } else { sheet::page(doc, &layout) };
+        let mut missing_plot = None;
+        if let Some(page) = &page {
+            // Na papíře platí tloušťky, i když je ve výkresu jejich zobrazení vypnuté.
+            view.header.lineweight_display = true;
+            missing_plot = sheet::apply_plot_style(&mut view, &page.plot_style, &plot, &self.fonts);
+        }
         let mut options = CompileOptions {
             font_files,
             xref_files: self.xrefs.clone(),
@@ -99,11 +112,12 @@ impl Cad {
             linetypes: Some(true),
             max_vertices: Some(MAX_VERTICES),
             max_hatch_pattern_lines: Some(20_000),
+            skip_non_plot_layers: !model,
             space: if model { DisplaySpace::Model } else { DisplaySpace::Layout(layout) },
             visual_style: if model {
                 VisualStyleRequest::Standard(StandardVisualStyle::ShadedWithEdges)
             } else {
-                VisualStyleRequest::ActiveViewport
+                VisualStyleRequest::Standard(StandardVisualStyle::Wireframe2D)
             },
             ..Default::default()
         };
@@ -130,6 +144,8 @@ impl Cad {
             }
         }
         info["missingFonts"] = json!(fonts);
+        info["missingPlotStyle"] = json!(missing_plot);
+        info["sheet"] = page.map_or(Json::Null, |p| p.json(self.origin));
         info["skipped"] = json!(skipped);
         info["fallbacks"] = json!(scene.fallback_kinds());
         info["pictures"] = json!(scene.pictures.len());
@@ -146,6 +162,41 @@ impl Cad {
     }
     pub fn take_lines(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.lines)
+    }
+
+    /// Texty zobrazených prvků: `[[číslo, text], …]`, blok má víc řádků.
+    pub fn texts(&self) -> String {
+        let mut out: Vec<Json> = Vec::new();
+        if let Some(doc) = &self.doc {
+            for (id, entity) in self.ids.iter().enumerate().filter_map(|(i, h)| Some((i, doc.get_entity(*h)?))) {
+                match entity {
+                    EntityType::Text(e) => out.push(json!([id, e.value])),
+                    EntityType::MText(e) => {
+                        let plain = acadrust::entities::mtext_format::parse_mtext(&e.value, true).to_plain_text();
+                        out.push(json!([id, plain]));
+                    }
+                    EntityType::Insert(e) => {
+                        out.extend(e.attributes.iter().filter(|a| !a.value.is_empty()).map(|a| json!([id, a.value])));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        json!(out).to_string()
+    }
+
+    /// BIM vlastnosti všech zobrazených prvků: `[[číslo, handle, hladina, {klíč: hodnota}], …]`.
+    pub fn bim_table(&self) -> String {
+        let mut out: Vec<Json> = Vec::new();
+        if let Some(doc) = &self.doc {
+            for (id, entity) in self.ids.iter().enumerate().filter_map(|(i, h)| Some((i, doc.get_entity(*h)?))) {
+                if let Some(b) = self.bim_of(entity) {
+                    let props: Map<String, Json> = b.props.iter().map(|(k, v)| (k.clone(), bim_json(v))).collect();
+                    out.push(json!([id, format!("{:X}", entity.common().handle.value()), entity.common().layer, props]));
+                }
+            }
+        }
+        json!(out).to_string()
     }
 
     /// Vlastnosti prvku podle čísla z geometrie.
@@ -224,6 +275,7 @@ impl Cad {
             "layouts": layouts.into_iter().map(|l| l.1).collect::<Vec<_>>(),
             "solids": solids, "bim": with_bim, "bimIncomplete": incomplete,
             "units": doc.header.insertion_units,
+            "ltscale": doc.header.linetype_scale, "psltscale": doc.header.paper_space_linetype_scaling,
         })
     }
 
@@ -331,6 +383,7 @@ impl Cad {
         };
         let (qx, qy, qz) = (quantiles(&mut xs), quantiles(&mut ys), quantiles(&mut zs));
         let origin = Vector3::new(qx[1].round(), qy[1].round(), qz[1].round());
+        self.origin = origin;
         let mut p = Packer { origin, ids: Vec::new(), id_of: HashMap::new(), layers: Vec::new(), layer_of: HashMap::new(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
 
         let mut fills: Vec<&acadrust::render::Fill> = scene.fills.iter().collect();
@@ -338,7 +391,13 @@ impl Cad {
         for f in fills {
             let id = p.id(f.source.selection_handle());
             let layer = p.layer(&f.style.layer);
-            let lit = f.normals.len() == f.triangles.len();
+            // Šrafy a masky mají normály taky, ale stínovat se nesmí; stínují se jen tělesa.
+            let flat = f.background
+                || match self.doc.as_ref().and_then(|d| d.get_entity(f.source.handle)) {
+                    Some(e) => !(is_body(e) || matches!(e, EntityType::Face3D(_) | EntityType::PolyfaceMesh(_) | EntityType::PolygonMesh(_) | EntityType::Region(_))),
+                    None => f.normals.windows(2).all(|w| w[0] == w[1]),
+                };
+            let lit = !flat && f.normals.len() == f.triangles.len();
             let flags = u8::from(f.style.aci7 && f.vertex_rgb.is_empty()) * FLAG_ACI7
                 | u8::from(lit) * FLAG_LIT
                 | u8::from(f.background) * FLAG_BACKGROUND;
@@ -351,7 +410,7 @@ impl Cad {
                     let i = t * 3 + k;
                     let rgb = f.vertex_rgb.get(i).copied().unwrap_or(f.style.rgb);
                     let n = if lit { f.normals[i] } else { Vector3::ZERO };
-                    p.vertex(&mut self.fills, tri[k], rgb, f.style.opacity, n, flags, id, layer);
+                    p.vertex(&mut self.fills, tri[k], rgb, f.style.opacity, n, flags, id, layer, f.order);
                 }
             }
         }
@@ -367,7 +426,7 @@ impl Cad {
             let infinite = s.path == DrawPath::Infinite;
             let mut segment = |a: Vector3, b: Vector3| {
                 if finite(&a) && finite(&b) {
-                    p.segment(&mut self.lines, a, b, s.style.rgb, s.style.opacity, flags, width, id, layer, !infinite);
+                    p.segment(&mut self.lines, a, b, s.style.rgb, s.style.opacity, flags, width, id, layer, s.order, !infinite);
                 }
             };
             if n == 1 {
@@ -397,7 +456,7 @@ impl Cad {
             let layer = p.layer(&layer_name);
             let flags = u8::from(g.aci7) * FLAG_ACI7;
             for v in faces.triangles(g) {
-                p.vertex(&mut self.texts, v, g.rgb, g.opacity, Vector3::ZERO, flags, id, layer);
+                p.vertex(&mut self.texts, v, g.rgb, g.opacity, Vector3::ZERO, flags, id, layer, g.order);
             }
         }
         self.ids = p.ids;
@@ -416,7 +475,8 @@ impl Cad {
             "origin": [origin.x, origin.y, origin.z],
             "min": p.min, "max": p.max,
             "core": [core(qx, origin.x), core(qy, origin.y), core(qz, origin.z)],
-            "layers": p.layers, "withoutBim": unmarked,
+            "layers": p.layers, "withoutBim": unmarked, "ids": self.ids.len(),
+            "orders": scene.strokes.iter().map(|s| s.order).chain(scene.fills.iter().map(|f| f.order)).chain(scene.glyphs.iter().map(|g| g.order)).max().unwrap_or(1),
         })
     }
 }
@@ -459,22 +519,24 @@ impl Packer {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn vertex(&mut self, out: &mut Vec<u8>, v: Vector3, rgb: [u8; 3], opacity: f32, n: Vector3, flags: u8, id: u32, layer: u32) {
+    fn vertex(&mut self, out: &mut Vec<u8>, v: Vector3, rgb: [u8; 3], opacity: f32, n: Vector3, flags: u8, id: u32, layer: u32, order: u32) {
         self.point(out, v, true);
         out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (opacity.clamp(0.0, 1.0) * 255.0) as u8]);
         let q = |x: f64| (x * 127.0).round().clamp(-127.0, 127.0) as i8 as u8;
         out.extend_from_slice(&[q(n.x), q(n.y), q(n.z), flags]);
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&layer.to_le_bytes());
+        out.extend_from_slice(&order.to_le_bytes());
     }
     #[allow(clippy::too_many_arguments)]
-    fn segment(&mut self, out: &mut Vec<u8>, a: Vector3, b: Vector3, rgb: [u8; 3], opacity: f32, flags: u8, width: u8, id: u32, layer: u32, bounds: bool) {
+    fn segment(&mut self, out: &mut Vec<u8>, a: Vector3, b: Vector3, rgb: [u8; 3], opacity: f32, flags: u8, width: u8, id: u32, layer: u32, order: u32, bounds: bool) {
         self.point(out, a, bounds);
         self.point(out, b, bounds);
         out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (opacity.clamp(0.0, 1.0) * 255.0) as u8]);
         out.extend_from_slice(&[width, 0, 0, flags]);
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&layer.to_le_bytes());
+        out.extend_from_slice(&order.to_le_bytes());
     }
 }
 

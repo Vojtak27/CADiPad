@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -17,39 +17,55 @@
 </head>
 <body>
 <header>
-  <button id="open" class="primary">Otevřít výkres</button>
+  <button id="open" class="primary">Otevřít</button>
   <span id="title"></span>
-  <select id="layout" aria-label="Model nebo rozvržení" hidden></select>
-  <div class="group" role="group" aria-label="Pohled">
+  <div class="group" id="dims" role="group" aria-label="Pohled">
     <button id="v2d" aria-pressed="true">2D</button>
     <button id="v3d" aria-pressed="false">3D</button>
   </div>
   <button id="fit">Celý výkres</button>
   <button id="bg">Světlé pozadí</button>
+  <button id="share">Sdílet obrázek</button>
   <button id="toggle" aria-pressed="true">Panel</button>
 </header>
 <main>
-  <div id="stage">
-    <canvas id="view"></canvas>
-    <div id="empty">
-      <h1>CADiPad</h1>
-      <p>Otevři DWG nebo DXF z aplikace Soubory, třeba z OneDrivu. Výkres se zpracuje v tomhle zařízení a nikam se neposílá.</p>
-      <button id="open2" class="primary">Otevřít výkres</button>
+  <div id="left">
+    <div id="stage">
+      <canvas id="view"></canvas>
+      <canvas id="over"></canvas>
+      <div id="tools" role="toolbar" aria-label="Nástroje" hidden>
+        <button data-tool="pick" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M6 3l12 9-5.5 1L10 19z"/></svg>Vybrat</button>
+        <button data-tool="measure" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 16L16 3l5 5L8 21zM7 12l2 2M10 9l3 3M13 6l2 2"/></svg>Měřit</button>
+        <button data-tool="note" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l4 4L9 19zM14 6l4 4"/></svg>Poznámky</button>
+        <button id="find"><svg viewBox="0 0 24 24"><path d="M15.5 15.5L21 21M10 17a7 7 0 100-14 7 7 0 000 14z"/></svg>Hledat</button>
+        <button id="gps" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M2 12h4M18 12h4M12 18a6 6 0 100-12 6 6 0 000 12zM12 13a1 1 0 100-2 1 1 0 000 2z"/></svg>Kde jsem</button>
+      </div>
+      <div id="bar" hidden></div>
+      <div id="empty">
+        <h1>CADiPad</h1>
+        <p>Otevři DWG nebo DXF z aplikace Soubory, třeba z OneDrivu. Výkres se zpracuje v tomhle zařízení a nikam se neposílá.</p>
+        <button id="open2" class="primary">Otevřít výkres</button>
+        <div id="recent"></div>
+      </div>
+      <div id="busy" hidden role="status"></div>
+      <div id="hint" hidden role="status"></div>
     </div>
-    <div id="busy" hidden role="status"></div>
-    <div id="hint" hidden></div>
+    <div id="sheets" role="tablist" aria-label="Model a rozvržení" hidden></div>
   </div>
   <aside id="panel">
     <nav role="tablist">
       <button role="tab" data-tab="layers" aria-selected="true">Hladiny</button>
       <button role="tab" data-tab="item" aria-selected="false">Prvek</button>
+      <button role="tab" data-tab="bim" aria-selected="false" hidden>BIM</button>
       <button role="tab" data-tab="file" aria-selected="false">Soubor</button>
     </nav>
     <section id="tab-layers"></section>
     <section id="tab-item" hidden></section>
+    <section id="tab-bim" hidden></section>
     <section id="tab-file" hidden></section>
   </aside>
 </main>
+<dialog id="ask"><form method="dialog"><h2></h2><input type="text" autocomplete="off"><div class="list"></div><div class="row"><button value="">Zavřít</button><button value="ok" class="primary">Vložit</button></div></form></dialog>
 <input type="file" id="pick-drawing" hidden>
 <input type="file" id="pick-fonts" multiple hidden>
 <input type="file" id="pick-xref" multiple hidden>

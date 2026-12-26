@@ -1,30 +1,31 @@
-// Kreslení ve WebGL2. Trojúhelníky: 28 bajtů na vrchol. Úsečky: 40 bajtů na kus.
+// Kreslení ve WebGL2. Trojúhelníky: 32 bajtů na vrchol. Úsečky: 44 bajtů na kus.
 const COMMON = `#version 300 es
 precision highp float; precision highp int;
-uniform vec3 target; uniform mat3 turn; uniform vec2 scale; uniform float depth, bias, picking;
+uniform vec3 target; uniform mat3 turn; uniform vec2 scale; uniform float depth, bias, picking, flatOrder, orders, sheetPx;
 uniform vec3 paper, ink;
 uniform highp sampler2D layers, marks;
 flat out vec4 vColor; 
 float layerState(uint i){ return texelFetch(layers, ivec2(int(i)%1024, int(i)/1024), 0).r; }
-vec4 place(vec3 p){ vec3 v = turn*(p-target); return vec4(v.xy*scale, -v.z*depth-bias, 1.); }
+// Ve 2D rozhoduje pořadí kreslení z výkresu, díky tomu fungují i podložené texty a masky.
+vec4 place(vec3 p, uint order, float kind){ vec3 v = turn*(p-target); float z = flatOrder>.5 ? .98-1.9*(float(order)*4.+kind)/(orders*4.+4.) : -v.z*depth-bias; return vec4(v.xy*scale, z, 1.); }
 vec4 idColor(uint id, float kind){ uint n=id+1u; return vec4(float(n&255u),float((n>>8)&255u),float((n>>16)&255u),kind)/255.; }
 vec4 shade(vec4 c, float flags, uint id, float state){
   int f=int(flags+.5);
   if((f&1)==1) c.rgb=ink;
   if((f&4)==4) c.rgb=paper;
-  float m=texelFetch(marks, ivec2(int(id)%1024, int(id)/1024), 0).r;
-  if(m>.1) return vec4(m>.7?vec3(1.,.54,0.):vec3(1.,.2,.45), 1.);
+  vec4 m=texelFetch(marks, ivec2(int(id)%1024, int(id)/1024), 0);
+  if(m.a>.1) return vec4(m.rgb,1.);
   // Tmavě modrá na tmavém a žlutá na bílém pozadí by nešly přečíst.
-  if((f&2)==0){ float l=dot(c.rgb,vec3(.3,.59,.11)); if(paper.r<.5 && l<.25) c.rgb=mix(c.rgb,vec3(1.),.42*(1.-l*4.)); else if(paper.r>.5 && l>.75 && (f&4)==0) c.rgb*=.72; }
+  if((f&6)==0 && sheetPx<=0.){ float l=dot(c.rgb,vec3(.3,.59,.11)); if(paper.r<.5 && l<.25) c.rgb=mix(c.rgb,vec3(1.),.42*(1.-l*4.)); else if(paper.r>.5 && l>.75 && (f&4)==0) c.rgb*=.72; }
   if(state<.9) c.rgb=mix(paper,c.rgb,.22);
   return c;
 }`;
 const TRI = COMMON + `
-layout(location=0) in vec3 pos; layout(location=1) in vec4 color; layout(location=2) in vec4 normal; layout(location=3) in uint id; layout(location=4) in uint layer;
+layout(location=0) in vec3 pos; layout(location=1) in vec4 color; layout(location=2) in vec4 normal; layout(location=3) in uint id; layout(location=4) in uint layer; layout(location=5) in uint order; uniform float kind;
 void main(){
   float s=layerState(layer);
   if(s<.1){ gl_Position=vec4(2.,2.,2.,1.); return; }
-  gl_Position=place(pos);
+  gl_Position=place(pos,order,kind);
   if(picking>.5){ vColor=idColor(id,255.); return; }
   // Příznaky jsou v posledním bajtu; normály přicházejí jako -1 až 1.
   float flags=normal.w*127.;
@@ -34,15 +35,15 @@ void main(){
 }`;
 const LINE = COMMON + `
 uniform vec2 size; uniform float unit;
-layout(location=0) in vec3 a; layout(location=1) in vec3 b; layout(location=2) in vec4 color; layout(location=3) in vec4 style; layout(location=4) in uint id; layout(location=5) in uint layer;
+layout(location=0) in vec3 a; layout(location=1) in vec3 b; layout(location=2) in vec4 color; layout(location=3) in vec4 style; layout(location=4) in uint id; layout(location=5) in uint layer; layout(location=6) in uint order;
 void main(){
   float s=layerState(layer);
   if(s<.1){ gl_Position=vec4(2.,2.,2.,1.); return; }
-  vec4 p=place(a), q=place(b);
+  vec4 p=place(a,order,1.), q=place(b,order,1.);
   vec2 d=(q.xy-p.xy)*size; float l=length(d); d=l>1e-6?d/l:vec2(1.,0.);
   float mm=style.x*255./50.;
-  float w=unit*(mm>.26?min(1.+mm*2.2,6.):1.15);
-  float m=texelFetch(marks, ivec2(int(id)%1024, int(id)/1024), 0).r; if(m>.1) w+=2.*unit;
+  float w=sheetPx>0.?max(mm*sheetPx,.9*unit):unit*(mm>.26?min(1.+mm*2.2,6.):1.15);
+  float m=texelFetch(marks, ivec2(int(id)%1024, int(id)/1024), 0).a; if(m>.9) w+=2.*unit;
   vec2 corner=vec2(float(gl_VertexID&1), float(gl_VertexID>>1)*2.-1.);
   gl_Position=mix(p,q,corner.x);
   gl_Position.xy+=(vec2(-d.y,d.x)*corner.y+d*(corner.x*2.-1.)*.5)*w/size;
@@ -52,17 +53,23 @@ const FRAG = `#version 300 es
 precision mediump float; flat in vec4 vColor; uniform float opaque; out vec4 o;
 void main(){ o=vColor; if(opaque>.5) return; }`;
 
+const PAPER = `#version 300 es
+precision highp float; uniform vec3 target; uniform mat3 turn; uniform vec2 scale; uniform vec4 rect; uniform vec3 paper; flat out vec4 vColor;
+void main(){ vec2 c=vec2(float(gl_VertexID&1),float(gl_VertexID>>1)); vec3 v=turn*(vec3(mix(rect.xy,rect.zw,c),target.z)-target); gl_Position=vec4(v.xy*scale,.995,1.); vColor=vec4(paper,1.); }`;
+const DARK = [.106, .125, .141], DESK = [.55, .59, .61];
+export const SELECTED = [255, 138, 0], MISSING = [255, 51, 115];
+
 export class View {
   constructor(canvas) {
     this.canvas = canvas;
     const gl = this.gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
     if (!gl) throw new Error('Prohlížeč nepodporuje WebGL2.');
-    this.tri = this.program(TRI); this.line = this.program(LINE);
+    this.tri = this.program(TRI); this.line = this.program(LINE); this.paperP = this.program(PAPER); this.empty = gl.createVertexArray();
     this.sets = {};
     this.target = [0, 0, 0]; this.zoom = 1; this.yaw = 0; this.pitch = 0; this.light = false;
     this.radius = 1; this.solid = false;
     this.layerTex = this.texture(); this.markTex = this.texture();
-    this.setLayers([]); this.setMarks(1, []);
+    this.setLayers([]); this.setMarks(1, new Map());
     this.pickFbo();
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.resize();
@@ -86,37 +93,40 @@ export class View {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     return t;
   }
-  fill(tex, values) {
-    const gl = this.gl, h = Math.max(1, Math.ceil(values.length / 1024)), d = new Uint8Array(1024 * h); d.set(values);
-    gl.bindTexture(gl.TEXTURE_2D, tex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1024, h, 0, gl.RED, gl.UNSIGNED_BYTE, d);
+  fill(tex, d, h, rgba) {
+    const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, tex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, rgba ? gl.RGBA8 : gl.R8, 1024, h, 0, rgba ? gl.RGBA : gl.RED, gl.UNSIGNED_BYTE, d);
     this.redraw();
   }
   /** 0 skrytá, 1 ztlumená, 2 plná */
-  setLayers(states) { this.states = states; this.fill(this.layerTex, states.map(s => s * 127)); }
-  setMarks(count, marked, selected = -1) {
-    const v = new Uint8Array(Math.max(1, count)); for (const i of marked) v[i] = 128; if (selected >= 0) v[selected] = 255; this.fill(this.markTex, v);
+  setLayers(states) { this.states = states; const h = Math.max(1, Math.ceil(states.length / 1024)), d = new Uint8Array(1024 * h); states.forEach((s, i) => d[i] = s * 127); this.fill(this.layerTex, d, h, false); }
+  /** colors: Map číslo prvku -> [r, g, b] */
+  setMarks(count, colors, selected = -1) {
+    const h = Math.max(1, Math.ceil(count / 1024)), d = new Uint8Array(4096 * h);
+    for (const [i, c] of colors) d.set([...c, 128], i * 4);
+    if (selected >= 0) d.set([...SELECTED, 255], selected * 4);
+    this.fill(this.markTex, d, h, true);
   }
   load({ info, fills, lines, texts }) {
     const gl = this.gl;
     for (const s of Object.values(this.sets)) { gl.deleteBuffer(s.buf); gl.deleteVertexArray(s.vao); }
-    this.info = info; this.data = { fills, lines, texts };
+    this.info = info; this.sheet = info.sheet; this.data = { fills, lines, texts };
     const make = (data, stride, attrs) => {
       const vao = gl.createVertexArray(), buf = gl.createBuffer();
       gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       attrs.forEach(([n, type, norm, off], i) => {
         gl.enableVertexAttribArray(i);
         if (type === gl.UNSIGNED_INT) gl.vertexAttribIPointer(i, n, type, stride, off); else gl.vertexAttribPointer(i, n, type, norm, stride, off);
-        if (stride === 40) gl.vertexAttribDivisor(i, 1);
+        if (stride === 44) gl.vertexAttribDivisor(i, 1);
       });
       gl.bindVertexArray(null);
       return { vao, buf, n: data.length / stride };
     };
     const F = gl.FLOAT, U = gl.UNSIGNED_BYTE, B = gl.BYTE, I = gl.UNSIGNED_INT;
-    const t = [[3, F, false, 0], [4, U, true, 12], [4, B, true, 16], [1, I, false, 20], [1, I, false, 24]];
-    this.sets = { fills: make(fills, 28, t), texts: make(texts, 28, t), lines: make(lines, 40, [[3, F, false, 0], [3, F, false, 12], [4, U, true, 24], [4, U, true, 28], [1, I, false, 32], [1, I, false, 36]]) };
+    const t = [[3, F, false, 0], [4, U, true, 12], [4, B, true, 16], [1, I, false, 20], [1, I, false, 24], [1, I, false, 28]];
+    this.sets = { fills: make(fills, 32, t), texts: make(texts, 32, t), lines: make(lines, 44, [[3, F, false, 0], [3, F, false, 12], [4, U, true, 24], [4, U, true, 28], [1, I, false, 32], [1, I, false, 36], [1, I, false, 40]]) };
     this.solid = false;
-    for (let i = 19; i < fills.length; i += 28) if (fills[i] & 2) { this.solid = true; break; }
+    for (let i = 19; i < fills.length; i += 32) if (fills[i] & 2) { this.solid = true; break; }
     const has = info.min[0] <= info.max[0];
     this.radius = has ? Math.hypot(...[0, 1, 2].map(i => info.max[i] - info.min[i])) || 1 : 1;
     this.fit();
@@ -137,29 +147,39 @@ export class View {
     const z = this.zoom * this.ratio; gl.uniform2f(u.scale, 2 * z / w, 2 * z / h);
     // Hloubka jen kolem toho, co je vidět, jinak by na dlouhé stavbě chyběla přesnost.
     gl.uniform1f(u.depth, .9 / (this.radius * 1.5)); gl.uniform1f(u.picking, picking ? 1 : 0);
-    const bg = this.light ? [1, 1, 1] : [.106, .125, .141]; gl.uniform3fv(u.paper, bg); gl.uniform3fv(u.ink, this.light ? [.07, .08, .09] : [1, 1, 1]);
+    gl.uniform3fv(u.paper, this.sheet || this.light ? [1, 1, 1] : DARK); if (u.ink) gl.uniform3fv(u.ink, this.sheet ? [0, 0, 0] : this.light ? [.07, .08, .09] : [1, 1, 1]);
+    gl.uniform1f(u.flatOrder, this.solid ? 0 : 1); gl.uniform1f(u.orders, this.info?.orders ?? 1);
+    gl.uniform1f(u.sheetPx, this.sheet && !picking ? this.sheet.unitsPerMm * z : 0);
     gl.uniform1i(u.layers, 0); gl.uniform1i(u.marks, 1); gl.uniform1f(u.opaque, 1);
     if (u.size) { gl.uniform2f(u.size, w, h); gl.uniform1f(u.unit, this.ratio * (picking ? 1.5 : 1)); }
   }
   pass(w, h, shift, picking) {
     const gl = this.gl, s = this.sets; if (!s.fills) return;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.layerTex); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.markTex); gl.activeTexture(gl.TEXTURE0);
-    if (this.solid) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); } else gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    if (this.sheet?.rect && !picking) {
+      const { p, u } = this.paperP, m = this.turn(), z = this.zoom * this.ratio; gl.useProgram(p); gl.bindVertexArray(this.empty);
+      gl.uniform3fv(u.target, this.target); gl.uniformMatrix3fv(u.turn, false, [0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c]])); gl.uniform2f(u.scale, 2 * z / w, 2 * z / h);
+      const r = this.sheet.rect, d = 4 / this.zoom; gl.disable(gl.BLEND);
+      gl.uniform4f(u.rect, r[0] + d, r[1] - d, r[2] + d, r[3] - d); gl.uniform3f(u.paper, .4, .43, .45); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.uniform4f(u.rect, ...r); gl.uniform3f(u.paper, 1, 1, 1); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
     if (picking) gl.disable(gl.BLEND); else { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
-    this.uniforms(this.tri, w, h, shift, picking); gl.uniform1f(this.tri.u.bias, 0);
-    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 2);
+    this.uniforms(this.tri, w, h, shift, picking); gl.uniform1f(this.tri.u.bias, 0); gl.uniform1f(this.tri.u.kind, 0);
+    if (this.solid) gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 2);
     gl.bindVertexArray(s.fills.vao); gl.drawArrays(gl.TRIANGLES, 0, s.fills.n);
     gl.disable(gl.POLYGON_OFFSET_FILL);
     this.uniforms(this.line, w, h, shift, picking); gl.uniform1f(this.line.u.bias, 2e-6);
     gl.bindVertexArray(s.lines.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, s.lines.n);
-    this.uniforms(this.tri, w, h, shift, picking); gl.uniform1f(this.tri.u.bias, 4e-6);
+    this.uniforms(this.tri, w, h, shift, picking); gl.uniform1f(this.tri.u.bias, 4e-6); gl.uniform1f(this.tri.u.kind, 2);
     gl.bindVertexArray(s.texts.vao); gl.drawArrays(gl.TRIANGLES, 0, s.texts.n);
     gl.bindVertexArray(null);
   }
   draw() {
     const gl = this.gl, c = this.canvas; gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, c.width, c.height);
-    gl.clearColor(...(this.light ? [1, 1, 1] : [.106, .125, .141]), 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clearColor(...(this.sheet ? this.sheet.rect ? DESK : [1, 1, 1] : this.light ? [1, 1, 1] : DARK), 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     this.pass(c.width, c.height, [0, 0], false);
+    this.ondraw?.();
   }
   pickFbo() {
     const gl = this.gl, n = this.pickSize = 49; this.fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
@@ -184,6 +204,27 @@ export class View {
     }
     this.redraw(); return best;
   }
+  /** Bod výkresu (bez bázového posunu) na obrazovku a zpět v půdorysu. */
+  toScreen(p) { const m = this.turn(), d = p.map((v, i) => v - this.target[i]), k = r => r[0] * d[0] + r[1] * d[1] + r[2] * d[2]; return [this.canvas.clientWidth / 2 + k(m[0]) * this.zoom, this.canvas.clientHeight / 2 - k(m[1]) * this.zoom]; }
+  toWorld(x, y) { return [this.target[0] + (x - this.canvas.clientWidth / 2) / this.zoom, this.target[1] + (this.canvas.clientHeight / 2 - y) / this.zoom, 0]; }
+  /** Uchopení: konec úsečky, jinak nejbližší bod na čáře. Jen v půdorysu. */
+  snap(x, y, reach = 22) {
+    const w = this.toWorld(x, y), r = reach / this.zoom, d = this.data?.lines; let end = null, ed = r, near = null, nd = r;
+    if (d) {
+      const f = new Float32Array(d.buffer, d.byteOffset, d.length >> 2), u = new Uint32Array(d.buffer, d.byteOffset, d.length >> 2), [X, Y] = w;
+      for (let i = 0; i < f.length; i += 11) {
+        const ax = f[i], ay = f[i + 1], bx = f[i + 3], by = f[i + 4];
+        if (ax < X - r && bx < X - r || ax > X + r && bx > X + r || ay < Y - r && by < Y - r || ay > Y + r && by > Y + r) continue;
+        if (this.states[u[i + 9]] !== 2) continue;
+        const da = Math.hypot(ax - X, ay - Y), db = Math.hypot(bx - X, by - Y);
+        if (da < ed) { ed = da; end = [ax, ay, f[i + 2]]; } if (db < ed) { ed = db; end = [bx, by, f[i + 5]]; }
+        const l = (bx - ax) ** 2 + (by - ay) ** 2, t = l ? Math.max(0, Math.min(1, ((X - ax) * (bx - ax) + (Y - ay) * (by - ay)) / l)) : 0;
+        const p = [ax + t * (bx - ax), ay + t * (by - ay), f[i + 2] + t * (f[i + 5] - f[i + 2])], dn = Math.hypot(p[0] - X, p[1] - Y);
+        if (dn < nd) { nd = dn; near = p; }
+      }
+    }
+    return end ? { p: end, kind: 'end' } : near ? { p: near, kind: 'line' } : { p: w, kind: 'free' };
+  }
   pan(dx, dy) { const m = this.turn(); for (let i = 0; i < 3; i++) this.target[i] -= (m[0][i] * dx - m[1][i] * dy) / this.zoom; this.redraw(); }
   zoomAt(x, y, k) {
     const px = x - this.canvas.clientWidth / 2, py = y - this.canvas.clientHeight / 2, z = this.zoom;
@@ -197,10 +238,11 @@ export class View {
       if (!data) return; const f = new Float32Array(data.buffer, data.byteOffset, data.length >> 2), u = new Uint32Array(data.buffer, data.byteOffset, data.length >> 2), s = stride / 4;
       for (let i = 0; i < f.length; i += s) { if (!test(u[i + at], u[i + at + 1])) continue; for (let p = 0; p < points; p++) for (let k = 0; k < 3; k++) { const v = f[i + p * 3 + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; } }
     };
-    if (this.data) { scan(this.data.fills, 28, 1, 5); scan(this.data.texts, 28, 1, 5); scan(this.data.lines, 40, 2, 8); }
+    if (this.data) { scan(this.data.fills, 32, 1, 5); scan(this.data.texts, 32, 1, 5); scan(this.data.lines, 44, 2, 8); }
     return lo[0] <= hi[0] ? [lo, hi] : null;
   }
   fit(box) {
+    if (!box && this.sheet?.rect) { const r = this.sheet.rect; box = [[r[0], r[1], 0], [r[2], r[3], 0]]; }
     if (!box && this.info) {
       const { min, max, core } = this.info; if (min[0] > max[0]) return;
       // Osamělý prvek kilometry daleko nesmí zmenšit celý výkres na tečku.
@@ -211,13 +253,14 @@ export class View {
     const [lo, hi] = box, m = this.turn(); this.target = lo.map((v, i) => (v + hi[i]) / 2);
     const span = r => Math.abs(r[0]) * (hi[0] - lo[0]) + Math.abs(r[1]) * (hi[1] - lo[1]) + Math.abs(r[2]) * (hi[2] - lo[2]);
     const w = Math.max(span(m[0]), 1e-3), h = Math.max(span(m[1]), 1e-3);
-    this.zoom = Math.min(this.canvas.clientWidth / w, this.canvas.clientHeight / h) * .88; this.redraw();
+    const left = this.canvas.clientWidth > 600 ? 92 : 0; // místo pro panel nástrojů
+    this.zoom = Math.min((this.canvas.clientWidth - left) / w, this.canvas.clientHeight / h) * .92; this.pan(left / 2, 0);
   }
   /** Přepnutí do 3D: otáčet kolem toho, co je právě uprostřed. */
   set3d(on) {
     if (on) {
       const hw = this.canvas.clientWidth / 2 / this.zoom, hh = this.canvas.clientHeight / 2 / this.zoom, z = [];
-      for (const [d, stride] of [[this.data?.fills, 7], [this.data?.lines, 10]]) {
+      for (const [d, stride] of [[this.data?.fills, 8], [this.data?.lines, 11]]) {
         if (!d) continue; const f = new Float32Array(d.buffer, d.byteOffset, d.length >> 2), step = stride * Math.max(1, Math.floor(f.length / stride / 200000));
         for (let i = 0; i < f.length; i += step) if (Math.abs(f[i] - this.target[0]) < hw && Math.abs(f[i + 1] - this.target[1]) < hh) z.push(f[i + 2]);
       }
