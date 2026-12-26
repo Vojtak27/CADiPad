@@ -209,7 +209,7 @@ export class View {
   toWorld(x, y) { return [this.target[0] + (x - this.canvas.clientWidth / 2) / this.zoom, this.target[1] + (this.canvas.clientHeight / 2 - y) / this.zoom, 0]; }
   /** Uchopení: konec úsečky, jinak nejbližší bod na čáře. Jen v půdorysu. */
   snap(x, y, reach = 22) {
-    const w = this.toWorld(x, y), r = reach / this.zoom, d = this.data?.lines; let end = null, ed = r, near = null, nd = r;
+    const w = this.toWorld(x, y), r = reach / this.zoom, d = this.data?.lines; let end = null, ed = r, near = null, nd = r; const close = [];
     if (d) {
       const f = new Float32Array(d.buffer, d.byteOffset, d.length >> 2), u = new Uint32Array(d.buffer, d.byteOffset, d.length >> 2), [X, Y] = w;
       for (let i = 0; i < f.length; i += 11) {
@@ -217,13 +217,25 @@ export class View {
         if (ax < X - r && bx < X - r || ax > X + r && bx > X + r || ay < Y - r && by < Y - r || ay > Y + r && by > Y + r) continue;
         if (this.states[u[i + 9]] !== 2) continue;
         const da = Math.hypot(ax - X, ay - Y), db = Math.hypot(bx - X, by - Y);
-        if (da < ed) { ed = da; end = [ax, ay, f[i + 2]]; } if (db < ed) { ed = db; end = [bx, by, f[i + 5]]; }
+        if (!this.known?.has(u[i + 8])) { if (da < ed) { ed = da; end = [ax, ay, f[i + 2]]; } if (db < ed) { ed = db; end = [bx, by, f[i + 5]]; } }
         const l = (bx - ax) ** 2 + (by - ay) ** 2, t = l ? Math.max(0, Math.min(1, ((X - ax) * (bx - ax) + (Y - ay) * (by - ay)) / l)) : 0;
         const p = [ax + t * (bx - ax), ay + t * (by - ay), f[i + 2] + t * (f[i + 5] - f[i + 2])], dn = Math.hypot(p[0] - X, p[1] - Y);
-        if (dn < nd) { nd = dn; near = p; }
+        if (dn < r && close.length < 40) close.push(f.subarray(i, i + 6)); if (dn < nd) { nd = dn; near = p; }
       }
     }
-    return end ? { p: end, kind: 'end' } : near ? { p: near, kind: 'line' } : { p: w, kind: 'free' };
+    // Průsečíky, středy a vložení mají přednost před obyčejným místem na čáře.
+    let best = end ? { p: end, kind: 'end', d: ed } : null; const try_ = (p, kind, handicap) => { const l = Math.hypot(p[0] - w[0], p[1] - w[1]) + handicap * r; if (l < r && (!best || l < best.d)) best = { p, kind, d: l }; };
+    for (let i = 0; i < close.length; i++) for (let j = i + 1; j < close.length; j++) { const a = close[i], b = close[j], dx = a[3] - a[0], dy = a[4] - a[1], ex = b[3] - b[0], ey = b[4] - b[1], c = dx * ey - dy * ex; if (Math.abs(c) < 1e-9 * Math.hypot(dx, dy) * Math.hypot(ex, ey)) continue; const t = ((b[0] - a[0]) * ey - (b[1] - a[1]) * ex) / c, u = ((b[0] - a[0]) * dy - (b[1] - a[1]) * dx) / c; if (t >= 0 && t <= 1 && u >= 0 && u <= 1) try_([a[0] + t * dx, a[1] + t * dy, a[2] + t * (a[5] - a[2])], 'cross', .1); }
+    const s = this.snaps; if (s) for (let i = 0; i < s.length; i += 5) if (Math.abs(s[i] - w[0]) < r && Math.abs(s[i + 1] - w[1]) < r && this.states[s[i + 4]] === 2) try_([s[i], s[i + 1], s[i + 2]], ['', 'mid', 'center', 'insert', 'end'][s[i + 3]], s[i + 3] === 4 ? 0 : .2);
+    return best ?? (near ? { p: near, kind: 'line' } : { p: w, kind: 'free' });
+  }
+  /** Prvky v okně; `crossing` bere i ty, které okno jen protíná. */
+  within([ax, ay, bx, by], crossing) {
+    const x0 = Math.min(ax, bx), x1 = Math.max(ax, bx), y0 = Math.min(ay, by), y1 = Math.max(ay, by), hit = new Set(), out = new Set();
+    const cuts = (x, y, X, Y) => { let a = 0, b = 1; const dx = X - x, dy = Y - y; for (const [p, q] of [[-dx, x - x0], [dx, x1 - x], [-dy, y - y0], [dy, y1 - y]]) { if (!p) { if (q < 0) return false; } else { const t = q / p; if (p < 0) a = Math.max(a, t); else b = Math.min(b, t); } } return a <= b; };
+    const scan = (d, stride, points, at) => { if (!d) return; const f = new Float32Array(d.buffer, d.byteOffset, d.length >> 2), u = new Uint32Array(d.buffer, d.byteOffset, d.length >> 2); for (let i = 0; i < f.length; i += stride) { if (this.states[u[i + at + 1]] !== 2) continue; const id = u[i + at]; for (let p = 0; p < points; p++) { const x = f[i + p * 3], y = f[i + p * 3 + 1]; if (x < x0 || x > x1 || y < y0 || y > y1) out.add(id); else hit.add(id); } if (points === 2 && !hit.has(id) && cuts(f[i], f[i + 1], f[i + 3], f[i + 4])) hit.add(id); } };
+    if (this.data) { scan(this.data.fills, 8, 1, 5); scan(this.data.texts, 8, 1, 5); scan(this.data.lines, 11, 2, 8); }
+    return [...hit].filter(id => crossing || !out.has(id));
   }
   pan(dx, dy) { const m = this.turn(); for (let i = 0; i < 3; i++) this.target[i] -= (m[0][i] * dx - m[1][i] * dy) / this.zoom; this.redraw(); }
   zoomAt(x, y, k) {
@@ -253,8 +265,7 @@ export class View {
     const [lo, hi] = box, m = this.turn(); this.target = lo.map((v, i) => (v + hi[i]) / 2);
     const span = r => Math.abs(r[0]) * (hi[0] - lo[0]) + Math.abs(r[1]) * (hi[1] - lo[1]) + Math.abs(r[2]) * (hi[2] - lo[2]);
     const w = Math.max(span(m[0]), 1e-3), h = Math.max(span(m[1]), 1e-3);
-    const left = this.canvas.clientWidth > 600 ? 92 : 0; // místo pro panel nástrojů
-    this.zoom = Math.min((this.canvas.clientWidth - left) / w, this.canvas.clientHeight / h) * .92; this.pan(left / 2, 0);
+    this.zoom = Math.min(this.canvas.clientWidth / w, this.canvas.clientHeight / h) * .92; this.redraw();
   }
   /** Přepnutí do 3D: otáčet kolem toho, co je právě uprostřed. */
   set3d(on) {

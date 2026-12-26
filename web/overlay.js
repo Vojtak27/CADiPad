@@ -3,7 +3,7 @@ import { INKS } from './dxf.js';
 export const cz = (v, d = 2) => Number(v).toLocaleString('cs-CZ', { minimumFractionDigits: d, maximumFractionDigits: d });
 export class Overlay {
   constructor(view, canvas) {
-    this.view = view; this.canvas = canvas; this.g = canvas.getContext('2d'); this.points = []; this.notes = []; this.draft = null; this.place = null; this.spot = null;
+    this.view = view; this.canvas = canvas; this.g = canvas.getContext('2d'); this.points = []; this.notes = []; this.draft = null; this.place = null; this.spot = null; this.aim = null; this.grips = null;
     view.ondraw = () => this.draw();
   }
   get origin() { return this.view.info?.origin ?? [0, 0, 0]; }
@@ -66,7 +66,21 @@ export class Overlay {
       }
       g.textAlign = 'start'; g.textBaseline = 'alphabetic';
     }
+    if (this.grips) this.grips.points.forEach((p, i) => { const [x, y] = this.screen(p); g.fillStyle = i === this.grips.active ? '#e5261f' : '#1769ff'; g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.rect(x - 7, y - 7, 14, 14); g.fill(); g.stroke(); });
+    if (this.aim) this.drawAim(g, w, h);
   }
+  drawAim(g, w, h) {
+    const a = this.aim, [x, y] = this.screen(a.p), last = this.points.at(-1) ?? (this.grips?.active >= 0 ? this.grips.points[this.grips.active] : null), names = { end: 'konec', cross: 'průsečík', mid: 'polovina', center: 'střed', insert: 'vložení', line: 'na čáře' };
+    const mark = (x, y, s) => { g.strokeStyle = '#fff'; for (const lw of [4, 2]) { g.lineWidth = lw; g.beginPath(); if (a.kind === 'end') g.rect(x - s, y - s, 2 * s, 2 * s); else if (a.kind === 'mid') { g.moveTo(x, y - s); g.lineTo(x + s, y + s); g.lineTo(x - s, y + s); g.closePath(); } else if (a.kind === 'center') g.arc(x, y, s, 0, 7); else if (a.kind === 'cross') { g.moveTo(x - s, y - s); g.lineTo(x + s, y + s); g.moveTo(x + s, y - s); g.lineTo(x - s, y + s); } else { g.moveTo(x - s * 1.6, y); g.lineTo(x + s * 1.6, y); g.moveTo(x, y - s * 1.6); g.lineTo(x, y + s * 1.6); } g.stroke(); g.strokeStyle = '#0a9d6c'; } };
+    let label = names[a.kind] ?? ''; if (last) { const q = this.screen(last), { k, paper } = this.scale(), l = Math.hypot(a.p[0] - last[0], a.p[1] - last[1]) * k; g.setLineDash([6, 5]); g.strokeStyle = '#0a9d6c'; g.lineWidth = 2; g.beginPath(); g.moveTo(...q); g.lineTo(x, y); g.stroke(); g.setLineDash([]); label = cz(l, paper ? 1 : 3) + (label ? ', ' + label : ''); }
+    mark(x, y, 8);
+    if (a.lens) {
+      const r = 62, z = 2.4, q = this.view.ratio, cx = Math.max(r + 8, Math.min(w - r - 8, a.x)), cy = a.y - r - 26 > 8 ? a.y - r - 26 : Math.min(h - r - 8, a.y + 64 + r + 40);
+      g.save(); g.beginPath(); g.arc(cx, cy, r, 0, 7); g.fillStyle = '#fff'; g.fill(); g.clip(); g.drawImage(this.view.canvas, (x - r / z) * q, (y - r / z) * q, 2 * r / z * q, 2 * r / z * q, cx - r, cy - r, 2 * r, 2 * r); mark(cx, cy, 9); g.restore(); g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke(); g.strokeStyle = '#1c2429'; g.lineWidth = 1; g.beginPath(); g.arc(cx, cy, r + 2, 0, 7); g.stroke();
+      if (label) this.tag(g, label, cx, cy + r + 2);
+    } else if (label) this.tag(g, label, Math.min(w - 60, x + 40), y - 22);
+  }
+  tag(g, t, x, y) { g.font = '600 14px -apple-system,system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; const w = g.measureText(t).width + 14; g.fillStyle = '#1c2429'; g.beginPath(); g.roundRect(x - w / 2, y - 12, w, 24, 6); g.fill(); g.fillStyle = '#fff'; g.fillText(t, x, y + 1); g.textAlign = 'start'; g.textBaseline = 'alphabetic'; }
 }
 function simplify(p, tol) {
   const keep = new Uint8Array(p.length); keep[0] = keep[p.length - 1] = 1; const todo = [[0, p.length - 1]];

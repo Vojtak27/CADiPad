@@ -3,6 +3,10 @@
 
 pub mod bim;
 mod edit;
+mod geom;
+mod import;
+mod mtext;
+mod query;
 mod sheet;
 mod text;
 
@@ -28,10 +32,12 @@ const MAX_VERTICES: usize = 24_000_000;
 #[derive(Default)]
 pub struct Cad {
     doc: Option<CadDocument>,
+    source: Option<CadDocument>,
     fonts: Vec<(String, Vec<u8>)>,
     xrefs: Vec<(String, Vec<u8>)>,
     bim: HashMap<u64, bim::BimData>,
     ids: Vec<Handle>,
+    layer_names: Vec<String>,
     origin: Vector3,
     fills: Vec<u8>,
     texts: Vec<u8>,
@@ -71,13 +77,8 @@ impl Cad {
         self.past.clear();
         self.future.clear();
         self.release();
-        let doc = if bytes.starts_with(b"AC10") {
-            DwgReader::from_stream(Cursor::new(bytes)).read().map_err(|e| JsError::new(&e.to_string()))?
-        } else {
-            DxfReader::from_reader(Cursor::new(bytes))
-                .and_then(|r| r.read())
-                .map_err(|e| JsError::new(&e.to_string()))?
-        };
+        self.source = None;
+        let doc = read(bytes).map_err(|e| JsError::new(&e))?;
         for object in doc.objects.values() {
             if let ObjectType::Unknown { type_name, handle, raw_dwg_data: Some(raw), .. } = object {
                 if type_name.starts_with("BimDb") {
@@ -98,7 +99,7 @@ impl Cad {
         let mut view = doc.clone();
         let missing = text::substitute_fonts(&mut view, &self.fonts);
         let mut font_files: Vec<_> = self.fonts.iter().filter(|(n, _)| !text::is_plot_style(n)).cloned().collect();
-        font_files.extend(text::builtin_fonts());
+        font_files.extend(text::builtin_fonts(&view));
         let model = layout.is_empty();
         if ltscale.is_finite() && ltscale > 0.0 {
             view.header.linetype_scale *= ltscale;
@@ -231,6 +232,11 @@ impl Cad {
         json!(out).to_string()
     }
 
+    /// Trojúhelníky řádku textu výšky 1, pro poznámky v PDF.
+    pub fn outline(&self, value: &str) -> Vec<f32> {
+        text::outline(value)
+    }
+
     /// BIM vlastnosti všech zobrazených prvků: `[[číslo, handle, hladina, {klíč: hodnota}], …]`.
     pub fn bim_table(&self) -> String {
         let mut out: Vec<Json> = Vec::new();
@@ -301,7 +307,7 @@ impl Cad {
             .map(|l| {
                 let s = sums.get(l.name.as_str());
                 json!({
-                    "name": l.name, "color": hex(l.color), "on": l.is_visible(), "linetype": l.line_type,
+                    "name": l.name, "color": hex(l.color), "on": l.is_visible(), "linetype": l.line_type, "locked": l.flags.locked,
                     "count": s.map_or(0, |s| s.count), "length": s.map_or(0.0, |s| s.length),
                     "measured": s.map_or(0, |s| s.measured), "bim": s.map_or(0, |s| s.bim),
                 })
@@ -519,6 +525,7 @@ impl Cad {
             }
         }
         self.ids = p.ids;
+        self.layer_names.clone_from(&p.layers);
         let unmarked: Vec<usize> = match &self.doc {
             Some(doc) => self
                 .ids
@@ -537,6 +544,14 @@ impl Cad {
             "layers": p.layers, "withoutBim": unmarked, "ids": self.ids.len(),
             "orders": scene.strokes.iter().map(|s| s.order).chain(scene.fills.iter().map(|f| f.order)).chain(scene.glyphs.iter().map(|g| g.order)).max().unwrap_or(1),
         })
+    }
+}
+
+pub(crate) fn read(bytes: Vec<u8>) -> Result<CadDocument, String> {
+    if bytes.starts_with(b"AC10") {
+        DwgReader::from_stream(Cursor::new(bytes)).read().map_err(|e| e.to_string())
+    } else {
+        DxfReader::from_reader(Cursor::new(bytes)).and_then(|r| r.read()).map_err(|e| e.to_string())
     }
 }
 

@@ -3,17 +3,101 @@
 use acadrust::entities::EntityType;
 use acadrust::render::GlyphRun;
 use acadrust::types::Vector3;
+use acadrust::tables::TextStyle;
 use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-const SANS: &[u8] = include_bytes!("../fonts/LiberationSans-Regular.ttf");
-const NARROW: &[u8] = include_bytes!("../fonts/LiberationSansNarrow-Regular.ttf");
-const SANS_NAME: &str = "cadipad-sans.ttf";
-const NARROW_NAME: &str = "cadipad-narrow.ttf";
+/// Písma přímo v aplikaci: volně šiřitelná, s českou diakritikou (viz fonts/README.md).
+const BUILTIN: &[(&str, &[u8])] = &[
+    ("sans", include_bytes!("../fonts/sans.ttf")),
+    ("sans-b", include_bytes!("../fonts/sans-b.ttf")),
+    ("sans-i", include_bytes!("../fonts/sans-i.ttf")),
+    ("sans-bi", include_bytes!("../fonts/sans-bi.ttf")),
+    ("narrow", include_bytes!("../fonts/narrow.ttf")),
+    ("narrow-b", include_bytes!("../fonts/narrow-b.ttf")),
+    ("narrow-i", include_bytes!("../fonts/narrow-i.ttf")),
+    ("narrow-bi", include_bytes!("../fonts/narrow-bi.ttf")),
+    ("serif", include_bytes!("../fonts/serif.ttf")),
+    ("serif-b", include_bytes!("../fonts/serif-b.ttf")),
+    ("serif-i", include_bytes!("../fonts/serif-i.ttf")),
+    ("serif-bi", include_bytes!("../fonts/serif-bi.ttf")),
+    ("mono", include_bytes!("../fonts/mono.ttf")),
+    ("mono-b", include_bytes!("../fonts/mono-b.ttf")),
+    ("mono-i", include_bytes!("../fonts/mono-i.ttf")),
+    ("mono-bi", include_bytes!("../fonts/mono-bi.ttf")),
+    ("carlito", include_bytes!("../fonts/carlito.ttf")),
+    ("carlito-b", include_bytes!("../fonts/carlito-b.ttf")),
+    ("carlito-i", include_bytes!("../fonts/carlito-i.ttf")),
+    ("carlito-bi", include_bytes!("../fonts/carlito-bi.ttf")),
+    ("caladea", include_bytes!("../fonts/caladea.ttf")),
+    ("caladea-b", include_bytes!("../fonts/caladea-b.ttf")),
+    ("caladea-i", include_bytes!("../fonts/caladea-i.ttf")),
+    ("caladea-bi", include_bytes!("../fonts/caladea-bi.ttf")),
+    ("gothic", include_bytes!("../fonts/gothic.ttf")),
+    ("gothic-b", include_bytes!("../fonts/gothic-b.ttf")),
+    ("gothic-i", include_bytes!("../fonts/gothic-i.ttf")),
+    ("gothic-bi", include_bytes!("../fonts/gothic-bi.ttf")),
+    ("wide", include_bytes!("../fonts/wide.ttf")),
+    ("wide-b", include_bytes!("../fonts/wide-b.ttf")),
+    ("iso", include_bytes!("../fonts/iso.ttf")),
+    ("iso-i", include_bytes!("../fonts/iso-i.ttf")),
+];
 
-pub fn builtin_fonts() -> Vec<(String, Vec<u8>)> {
-    vec![(SANS_NAME.into(), cap_height_font(SANS.to_vec())), (NARROW_NAME.into(), cap_height_font(NARROW.to_vec()))]
+fn builtin_name(key: &str) -> String {
+    format!("cadipad-{key}.ttf")
+}
+
+/// Vestavěná písma, která styly ve výkresu po náhradě opravdu používají.
+pub fn builtin_fonts(doc: &CadDocument) -> Vec<(String, Vec<u8>)> {
+    BUILTIN
+        .iter()
+        .filter(|(k, _)| *k == "sans" || doc.text_styles.iter().any(|s| s.font_file == builtin_name(k)))
+        .map(|(k, b)| (builtin_name(k), cap_height_font(b.to_vec())))
+        .collect()
+}
+
+pub fn outline(text: &str) -> Vec<f32> {
+    let files = vec![(builtin_name("sans"), Arc::<[u8]>::from(cap_height_font(BUILTIN[0].1.to_vec())))];
+    Faces::new(&files).plain(text)
+}
+
+/// Nejbližší vestavěné písmo podle souboru, rodiny a názvu stylu.
+fn closest(file: &str, family: &str, truetype: bool) -> &'static str {
+    let f = stem(file);
+    let all = format!("{f} {}", family.to_lowercase());
+    let any = |list: &[&str]| list.iter().any(|x| all.contains(x));
+    let family = if any(&["narrow", "arialn", "condensed", "helvetica-n"]) {
+        "narrow"
+    } else if any(&["isocp", "isoct", "iso3098", "gost", "txt", "simplex", "romans", "osifont", "technic", "bold.shx"]) && !f.contains("monotxt") {
+        "iso"
+    } else if any(&["gothic", "avant", "futura", "gothicb"]) {
+        "gothic"
+    } else if any(&["calibri", "carlito", "segoe", "open sans", "opensans"]) {
+        "carlito"
+    } else if any(&["cambria", "caladea"]) {
+        "caladea"
+    } else if any(&["verdana", "tahoma", "dejavu", "trebuc"]) {
+        "wide"
+    } else if any(&["courier", "cour", "mono", "consola"]) {
+        "mono"
+    } else if any(&["times", "roman", "georgia", "garamond", "serif", "italic", "book"]) && !any(&["sans"]) {
+        "serif"
+    } else if truetype || any(&["arial", "helvet", "swiss"]) {
+        "sans"
+    } else {
+        "iso"
+    };
+    let tail = f.strip_prefix("arialn").or_else(|| f.strip_prefix("arial")).or_else(|| f.strip_prefix("times")).or_else(|| f.strip_prefix("calibri")).or_else(|| f.strip_prefix("gothic")).or_else(|| f.strip_prefix("cour")).unwrap_or("");
+    let bold = all.contains("bold") || matches!(tail, "b" | "bd" | "bi" | "z");
+    let italic = all.contains("italic") || all.contains("oblique") || matches!(tail, "i" | "bi" | "z");
+    let want = match (bold, italic) {
+        (true, true) => format!("{family}-bi"),
+        (true, false) => format!("{family}-b"),
+        (false, true) => format!("{family}-i"),
+        _ => family.to_string(),
+    };
+    BUILTIN.iter().map(|(k, _)| *k).find(|k| *k == want).or_else(|| BUILTIN.iter().map(|(k, _)| *k).find(|k| *k == family)).unwrap_or("sans")
 }
 
 /// CAD měří výšku textu po velkém písmenu, TrueType po celém čtverci písma.
@@ -65,17 +149,43 @@ pub fn substitute_fonts(doc: &mut CadDocument, own: &[(String, Vec<u8>)]) -> Vec
             continue;
         }
         let wanted = names.into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();
-        let truetype = !style.true_type_font.is_empty() || wanted.to_lowercase().ends_with(".ttf");
+        let truetype = !style.true_type_font.is_empty() || wanted.to_lowercase().ends_with(".ttf") || wanted.to_lowercase().ends_with(".otf");
         if used.contains(&style.name.to_lowercase()) && !wanted.is_empty() && !missing.contains(&wanted) {
             missing.push(wanted);
         }
-        let slim = [&style.font_file, &style.true_type_font].iter().any(|n| {
-            let n = n.to_lowercase();
-            n.contains("narrow") || n.starts_with("arialn") || n.contains("isocp") || n.contains("condensed")
-        });
-        style.font_file = if truetype && !slim { SANS_NAME } else { NARROW_NAME }.into();
+        style.font_file = builtin_name(closest(&style.font_file, &style.true_type_font, truetype));
         style.true_type_font.clear();
         style.big_font_file.clear();
+    }
+    // Odstavcový text může měnit písmo uvnitř (\\fCentury Gothic|b1…); jméno písma pak slouží jako styl.
+    let mut inline: HashMap<String, (usize, usize)> = HashMap::new();
+    for e in doc.entities() {
+        let value = match e {
+            EntityType::MText(t) => &t.value,
+            EntityType::MultiLeader(m) => &m.context.text_string,
+            _ => continue,
+        };
+        for part in value.split("\\f").skip(1).chain(value.split("\\F").skip(1)) {
+            let Some((spec, _)) = part.split_once(';') else { continue };
+            let name = spec.split('|').next().unwrap_or("").trim().to_string();
+            if !name.is_empty() {
+                let n = inline.entry(name).or_default();
+                n.0 += 1;
+                n.1 += usize::from(spec.contains("|b1"));
+            }
+        }
+    }
+    for (name, (all, bold)) in inline {
+        if doc.text_styles.get(&name).is_some() {
+            continue;
+        }
+        let mut style = TextStyle::new(&name);
+        let user = own.iter().find(|(o, _)| !is_plot_style(o) && stem(o) == stem(&name));
+        style.font_file = match user {
+            Some((file, _)) => file.clone(),
+            None => builtin_name(closest(&name, if bold * 2 > all { "bold" } else { "" }, !name.to_lowercase().ends_with(".shx"))),
+        };
+        let _ = doc.text_styles.add(style);
     }
     missing
 }
@@ -98,7 +208,9 @@ impl<'a> Faces<'a> {
         if let Some(g) = self.glyphs.get(&key) {
             return Some(g.clone());
         }
-        let face = self.faces.get(font)?;
+        // Znak, který písmo nemá, se vezme z bezpatkového.
+        let own = self.faces.get(font)?;
+        let face = if own.glyph_index(ch).is_some() { own } else { self.faces.get("cadipad-sans.ttf").filter(|f| f.glyph_index(ch).is_some()).unwrap_or(own) };
         let em = f64::from(face.units_per_em());
         let id = face.glyph_index(ch).unwrap_or_default();
         let mut outline = Outline::default();
@@ -107,6 +219,17 @@ impl<'a> Faces<'a> {
         let glyph = Arc::new((outline.triangles(em), advance));
         self.glyphs.insert(key, glyph.clone());
         Some(glyph)
+    }
+
+    /// Řádek textu výšky 1 od počátku, vestavěným písmem.
+    pub fn plain(&mut self, text: &str) -> Vec<f32> {
+        let (mut pen, mut out) = (0.0, Vec::new());
+        for ch in text.chars() {
+            let Some(g) = self.glyph("cadipad-sans.ttf", ch) else { continue };
+            out.extend(g.0.iter().flat_map(|p| [(pen + p[0]) as f32, p[1] as f32]));
+            pen += g.1;
+        }
+        out
     }
 
     pub fn triangles(&mut self, run: &GlyphRun) -> Vec<Vector3> {

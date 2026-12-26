@@ -19,6 +19,7 @@ const actions = {
   ids(cad, { handles }) { return [[...cad.ids_of(handles.join(','))]]; },
   handles(cad, { ids }) { return [ids.map(id => JSON.parse(cad.info(id))?.handle).filter(Boolean)]; },
   save(cad) { const b = cad.save(); return [b, [b.buffer]]; },
+  call(cad, { method, args }) { return [cad[method](...args)]; },
   info(cad, { id }) { return [JSON.parse(cad.info(id))]; },
 };
 let queue = Promise.resolve();

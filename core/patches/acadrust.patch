@@ -29,8 +29,21 @@ index 44055c8..a820def 100644
      let along = ml.context.text_direction;
      let turned = along.y.abs() > 1e-9 || along.x < -1e-9;
      if turned && ml.context.text_normal.z > 0.99 {
+diff --git a/src/entities/modification/explode/mod.rs b/src/entities/modification/explode/mod.rs
+index 2259751..28cd0c7 100644
+--- a/src/entities/modification/explode/mod.rs
++++ b/src/entities/modification/explode/mod.rs
+@@ -286,7 +286,7 @@ pub(crate) use leaders::{leader_common, leader_line_path, line_arrowhead_handle,
+ pub(crate) use leaders::{explode_leader_hooked, leader_hook_size};
+ use dimensions::*;
+ #[cfg(feature = "render-compile")]
+-pub(crate) use text::mtext_tab_starts;
++pub(crate) use text::{mtext_alignments, mtext_tab_starts};
+ pub(crate) use hatch::hatch_area;
+ #[cfg(feature = "render-compile")]
+ pub(crate) use hatch::{explode_hatch_bounded, MAX_HATCH_PATTERN_LINES};
 diff --git a/src/entities/modification/explode/text.rs b/src/entities/modification/explode/text.rs
-index dd0795c..d6ca630 100644
+index dd0795c..8e67ae3 100644
 --- a/src/entities/modification/explode/text.rs
 +++ b/src/entities/modification/explode/text.rs
 @@ -5,7 +5,8 @@ pub(super) fn wrap_paragraph(text: &str, width: f64, char_width: f64) -> Vec<Str
@@ -52,7 +65,94 @@ index dd0795c..d6ca630 100644
              lines.push(std::mem::take(&mut line));
              line = word.to_string();
          } else {
-@@ -293,6 +294,7 @@ fn wrap_formatted_paragraphs(
+@@ -160,10 +161,45 @@ pub(super) fn explode_formatted_mtext(
+     let (x_axis, y_axis) = mtext_axes(mtext);
+     let column_width = (mtext.rectangle_width + mtext.column_data.gutter).max(0.0);
+     let lines = wrap_formatted_paragraphs(document, mtext.rectangle_width, base_height);
++    // CADiPad: a line's own height sets its distance from the one above, and
++    // the whole paragraph hangs from its attachment point.
++    let factor = spacing / (base_height * 5.0 / 3.0);
++    let mut heights: Vec<f64> = Vec::new();
++    for line in &lines {
++        let own = line.iter().map(|piece| span_height(piece.span, base_height)).fold(0.0, f64::max);
++        heights.push(if own > 0.0 { own } else { heights.last().copied().unwrap_or(base_height) });
++    }
++    let mut baselines: Vec<f64> = Vec::new();
++    for (index, height) in heights.iter().enumerate() {
++        let (_, row) = mtext_column_layout(mtext, lines.len(), index);
++        baselines.push(match baselines.last() {
++            Some(above) if row > 0 => above - (height + heights[index - 1] * 2.0 / 3.0) * factor,
++            _ => -height,
++        });
++    }
++    // The drawing stores how tall the paragraph really was, with spacing
++    // codes and fonts this layout only estimates.
++    let hanging = lines.last().is_some_and(|line| line.iter().any(|piece| piece.text.contains(['g', 'j', 'p', 'q', 'y', ',', ';', '(', ')', '[', ']', '/'])));
++    let last = heights.last().copied().unwrap_or(0.0);
++    if let (Some(low), Some(high), 0 | 1) = (baselines.last().copied(), heights.first().copied(), mtext.column_data.column_count) {
++        let stored = mtext.extents_height - high - if hanging { last * 0.3 } else { 0.0 };
++        let ratio = stored / (-low - high).max(1e-12);
++        if mtext.extents_height > 0.0 && lines.len() > 1 && (0.75..1.8).contains(&ratio) {
++            for y in &mut baselines {
++                *y = -high + (*y + high) * ratio;
++            }
++        }
++    }
++    let lowest = baselines.iter().copied().fold(0.0, f64::min);
++    let lift = match (mtext.attachment_point as i32 - 1).div_euclid(3).clamp(0, 2) {
++        0 => 0.0,
++        1 => -lowest / 2.0,
++        _ => -lowest,
++    };
+     let mut result = Vec::new();
+     for (line_index, line) in lines.iter().enumerate() {
+-        let (column_index, row_index) = mtext_column_layout(mtext, lines.len(), line_index);
+-        let y = -(row_index as f64) * spacing - base_height;
++        let (column_index, _) = mtext_column_layout(mtext, lines.len(), line_index);
++        let y = baselines[line_index] + lift;
+         let column_offset = x_axis * (column_width * column_index as f64);
+         for piece in line {
+             let span = piece.span;
+@@ -228,6 +264,9 @@ struct LinePiece<'a> {
+     x: f64,
+     #[cfg_attr(not(feature = "render-compile"), expect(dead_code, reason = "read by `mtext_tab_starts`, which only the renderer calls"))]
+     tab: bool,
++    /// CADiPad: the paragraph's own alignment, 1 left, 2 right, 3 centre.
++    #[cfg_attr(not(feature = "render-compile"), expect(dead_code, reason = "read by `mtext_alignments`, which only the renderer calls"))]
++    align: i32,
+ }
+ 
+ /// The next tab stop after `x`: a set stop, else the left margin when `x` is
+@@ -273,6 +312,28 @@ pub(crate) fn mtext_tab_starts(mtext: &MText) -> Vec<bool> {
+         .collect()
+ }
+ 
++/// CADiPad: for every TEXT part of this MTEXT the alignment of its line,
++/// 0 left, 1 centre, 2 right. Empty when the parts carry their own.
++#[cfg(feature = "render-compile")]
++pub(crate) fn mtext_alignments(mtext: &MText) -> Vec<u8> {
++    let formatted = mtext_format::parse_mtext(&mtext.value, false);
++    if !uses_formatted_layout(&formatted) {
++        return Vec::new();
++    }
++    let base_height = if mtext.height > 0.0 { mtext.height } else { 1.0 };
++    let column = (mtext.attachment_point as i32 - 1).rem_euclid(3) as u8;
++    wrap_formatted_paragraphs(&formatted, mtext.rectangle_width, base_height)
++        .iter()
++        .flatten()
++        .map(|piece| match piece.align {
++            1 => 0,
++            2 => 2,
++            3 => 1,
++            _ => column,
++        })
++        .collect()
++}
++
+ fn uses_formatted_layout(document: &mtext_format::MTextDocument) -> bool {
+     has_paragraph_layout(document)
+         || document.paragraphs.iter().any(|paragraph| {
+@@ -293,12 +354,15 @@ fn wrap_formatted_paragraphs(
      width: f64,
      base_height: f64,
  ) -> Vec<Vec<LinePiece<'_>>> {
@@ -60,7 +160,15 @@ index dd0795c..d6ca630 100644
      let mut lines = Vec::new();
      let (mut first, mut left, mut right) = (0.0, 0.0, 0.0);
      let mut stops: Vec<f64> = Vec::new();
-@@ -313,7 +315,7 @@ fn wrap_formatted_paragraphs(
+     let mut in_heights = false;
++    let mut align = 0;
+     for paragraph in &document.paragraphs {
+         let props = &paragraph.properties;
++        align = props.alignment.map_or(align, |a| a as i32);
+         in_heights |= props.in_text_heights;
+         let unit = if in_heights { base_height } else { 1.0 };
+         first = props.first_line_indent.map_or(first, |v| v * unit);
+@@ -313,7 +377,7 @@ fn wrap_formatted_paragraphs(
                  .collect();
              stops.sort_by(f64::total_cmp);
          }
@@ -69,7 +177,7 @@ index dd0795c..d6ca630 100644
          let mut origin = left + first;
          let mut line = Vec::new();
          let mut advance = origin;
-@@ -331,7 +333,6 @@ fn wrap_formatted_paragraphs(
+@@ -331,7 +395,6 @@ fn wrap_formatted_paragraphs(
                  continue;
              }
              let char_width = span_height(span, base_height)
@@ -77,16 +185,18 @@ index dd0795c..d6ca630 100644
                  * span.properties.width_factor.unwrap_or(1.0).max(1e-9);
              for (segment_index, segment) in value.split('\t').enumerate() {
                  if segment_index > 0 {
-@@ -349,7 +350,7 @@ fn wrap_formatted_paragraphs(
+@@ -348,8 +411,9 @@ fn wrap_formatted_paragraphs(
+                         x: advance,
                          text: segment.to_string(),
                          tab: std::mem::take(&mut tab),
++                        align,
                      });
 -                    advance += segment.chars().count() as f64 * char_width;
 +                    advance += wrap_measure::width(segment) * char_width;
                      after_space = segment.ends_with(' ');
                      continue;
                  }
-@@ -358,7 +359,7 @@ fn wrap_formatted_paragraphs(
+@@ -358,7 +422,7 @@ fn wrap_formatted_paragraphs(
                  let mut run_tab = false;
                  for (index, word) in segment.split(' ').enumerate() {
                      let token = if index == 0 { word.to_string() } else { format!(" {word}") };
@@ -95,7 +205,15 @@ index dd0795c..d6ca630 100644
                      let breakable = index > 0 || after_space;
                      if breakable
                          && advance > origin + 1e-9
-@@ -379,7 +380,7 @@ fn wrap_formatted_paragraphs(
+@@ -371,6 +435,7 @@ fn wrap_formatted_paragraphs(
+                                 x: run_x,
+                                 text: std::mem::take(&mut run),
+                                 tab: std::mem::take(&mut run_tab),
++                                align,
+                             });
+                         }
+                         lines.push(std::mem::take(&mut line));
+@@ -379,7 +444,7 @@ fn wrap_formatted_paragraphs(
                          run_x = left;
                          run_tab = false;
                          tab = false;
@@ -104,6 +222,15 @@ index dd0795c..d6ca630 100644
                      } else {
                          if run.is_empty() {
                              run_x = advance;
+@@ -391,7 +456,7 @@ fn wrap_formatted_paragraphs(
+                 }
+                 after_space = segment.ends_with(' ');
+                 if !run.is_empty() {
+-                    line.push(LinePiece { span, x: run_x, text: run, tab: run_tab });
++                    line.push(LinePiece { span, x: run_x, text: run, tab: run_tab, align });
+                 }
+             }
+         }
 diff --git a/src/entities/text.rs b/src/entities/text.rs
 index 9aaba52..b7e0604 100644
 --- a/src/entities/text.rs
@@ -138,7 +265,7 @@ index 9aaba52..b7e0604 100644
      s.chars()
          .map(|c| match c as u32 {
 diff --git a/src/render/compile.rs b/src/render/compile.rs
-index b3e78e0..172f2b4 100644
+index b3e78e0..452d8c8 100644
 --- a/src/render/compile.rs
 +++ b/src/render/compile.rs
 @@ -1169,6 +1169,23 @@ impl Compiler<'_> {
@@ -182,7 +309,57 @@ index b3e78e0..172f2b4 100644
              _ => entity.explode(),
          };
          // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
-@@ -3118,9 +3136,40 @@ impl Compiler<'_> {
+@@ -3052,6 +3070,49 @@ impl Compiler<'_> {
+             }
+             advance += self.text_advance(text);
+         }
++        // CADiPad: centred and right lines go by their measured width.
++        let aligned = crate::entities::modification::explode::mtext_alignments(mtext);
++        if aligned.is_empty() {
++            return;
++        }
++        let mut rows: Vec<(usize, usize, f64)> = Vec::new();
++        let mut last = f64::NAN;
++        for (index, part) in parts.iter().enumerate() {
++            let EntityType::Text(text) = part else {
++                continue;
++            };
++            let relative = text.insertion_point - mtext.insertion_point;
++            let (x, y) = (relative.dot(&x_axis), relative.dot(&y_axis));
++            let end = x + self.text_advance(text);
++            match rows.last_mut() {
++                Some(row) if (last - y).abs() <= 1e-7 => {
++                    row.1 = index;
++                    row.2 = row.2.max(end);
++                }
++                _ => rows.push((index, index, end)),
++            }
++            last = y;
++        }
++        let widest = rows.iter().map(|row| row.2).fold(0.0, f64::max);
++        let frame = if mtext.rectangle_width > 0.0 { mtext.rectangle_width } else { widest };
++        let left = match (mtext.attachment_point as i32 - 1).rem_euclid(3) {
++            0 => 0.0,
++            1 => -frame / 2.0,
++            _ => -frame,
++        };
++        for (from, to, width) in rows {
++            let shift = left
++                + match aligned.get(from).copied().unwrap_or(0) {
++                    1 => (frame - width) / 2.0,
++                    2 => frame - width,
++                    _ => 0.0,
++                };
++            for part in &mut parts[from..=to] {
++                if let EntityType::Text(text) = part {
++                    text.insertion_point = text.insertion_point + x_axis * shift;
++                }
++            }
++        }
+     }
+ 
+     /// The background mask (flag 1, in the drawing's background colour with
+@@ -3118,9 +3179,40 @@ impl Compiler<'_> {
          }
      }
  
@@ -224,7 +401,7 @@ index b3e78e0..172f2b4 100644
          self.layout_mtext_parts(mtext, &mut parts);
          let (x_axis, y_axis) = mtext_text_axes(mtext);
          let mut all = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-@@ -3633,6 +3682,12 @@ impl Compiler<'_> {
+@@ -3633,6 +3725,12 @@ impl Compiler<'_> {
          let marks = self.drawable_marks(marks);
          let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
          let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
@@ -237,7 +414,7 @@ index b3e78e0..172f2b4 100644
          let has_width = widths.iter().any(|&(from, to)| from > 1e-9 || to > 1e-9);
          let triangles = if lengths.len() < 2 || !has_width {
              solid
-@@ -3675,12 +3730,30 @@ impl Compiler<'_> {
+@@ -3675,12 +3773,30 @@ impl Compiler<'_> {
                  .into_iter()
                  .map(|curve| transform_curve(transform, curve))
                  .collect();
@@ -268,7 +445,7 @@ index b3e78e0..172f2b4 100644
      fn emit_polyline2d(
          &mut self,
          poly: &crate::entities::Polyline2D,
-@@ -3690,7 +3763,16 @@ impl Compiler<'_> {
+@@ -3690,7 +3806,16 @@ impl Compiler<'_> {
          source: EntityRef,
      ) {
          let points = world(transform, polyline2d_points(poly));
